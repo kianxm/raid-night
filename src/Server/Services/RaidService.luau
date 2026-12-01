@@ -10,7 +10,7 @@
 	server state.
 	  Grab    Every pad has a "StealPrompt" ProximityPrompt. Holding it asks for a grab; the
 	          server times the hold itself (Config.LiveRaid.grabHoldSeconds) and re-checks
-	          RaidRules.canGrabLive on every frame: kill switch (Escrow.canStartTransfer, the
+	          RaidRules.canGrabLive 10 times a second: kill switch (Escrow.canStartTransfer, the
 	          only Config.Flags read), not your den, owner online and loaded, one carry at a time,
 	          live protection, the pair limit, the post-loss safety window (and no other carry
 	          from that den under way), range to the server pad part. The critter is the one the
@@ -58,6 +58,23 @@
 	  Lockdown (Raid/Lockdown.luau): Net.Requests.Lockdown, entry block, 45 s with cooldown
 	  Studio only: Raid/TestHook.luau seeds a stand-in den for single-client tests (D-010)
 
+	Gear (P2.10): Raid/Gear.luau runs UseGear / GetGear. Here a carry's walk speed and movement
+	budget follow the carrier's speed coil (Gear.speeds) and the owner's tag range follows smoke
+	(Gear.liveTagRange); Lockdown honours lockpick passes. Grapple and lockpick never run while
+	carrying, so a carry's budget and street checks never see a server move from gear.
+
+	Onboarding (P2.6r, D-063, D-064):
+	  New-player shield  RaidRules.canGrabLive refuses a den whose owner first joined less than
+	          Config.Protection.newPlayerLiveShieldSeconds ago (NewPlayerShield); its prompts hide and
+	          the den shows NewPlayerShieldUntil (server time, display only).
+	  Tutorial den  Raid/TutorialDen.luau: the guided first steal from a server-owned den in front
+	          of the player's own, carried home under the live carry rules, granted by
+	          IncomeService.grantTutorialCritter (no Escrow). A tutorial carry counts as carrying here.
+	  Reporting  Raid/RaidEvents.luau: raid_started / raid_ended / revenge_started analytics, and
+	          after a live escape that moved the critter (or a credited async escape) the successful
+	          raid count and NotificationService.onSuccessfulRaid. The carried critter is drawn by
+	          Raid/CarryProp.luau (CritterView: tier and mutation look).
+
 	Async raids (P1.3a): Raid/AsyncRaid.luau runs StartRaid, pocket dens (Raid/Pocket.luau), traps,
 	guards, the timer, grabs and GetRaidLog. An escape ends in RaidService.onAsyncEscape below,
 	which hands it to EscrowService.transferAsync (P1.3b).
@@ -92,14 +109,19 @@ local Net = require(Shared.Net)
 local Plots = require(Shared.Plots)
 local RaidRules = require(Shared.RaidRules)
 local Types = require(Shared.Types)
+local WorldKit = require(Shared.WorldKit)
 local DataService = require(script.Parent.DataService)
 local EscrowService = require(script.Parent.EscrowService)
 local DenWorldService = require(script.Parent.DenWorldService) :: any
 local IncomeService = require(script.Parent.IncomeService) :: any
+local CarryProp = require(script.Parent.Parent.Raid.CarryProp)
+local RaidEvents = require(script.Parent.Parent.Raid.RaidEvents)
+local TutorialDen = require(script.Parent.Parent.Raid.TutorialDen)
 local MatchmakingService = require(script.Parent.MatchmakingService) :: any
 local RaidFolder = script.Parent.Parent.Raid
 local Lockdown = require(RaidFolder.Lockdown)
 local AsyncRaid = require(RaidFolder.AsyncRaid)
+local Gear = require(RaidFolder.Gear)
 local ReplayStore = require(RaidFolder.ReplayStore)
 
 type PlayerProfile = Types.PlayerProfile
@@ -130,7 +152,8 @@ type Carry = {
 	floorY: number, -- top of the den floor, for the carry height check
 	wasInsideDefenderDen: boolean,
 	crossedStreet: boolean,
-	prop: BasePart,
+	prop: Instance, -- CarryProp: the critter over the carrier's head
+	startedAt: number?, -- os.clock() once the carry started (raid_started logged), for raid_ended
 }
 
 local LIVE_GLOW = 0 -- Phase 0 live steals take the critter only (decision D-015)
@@ -160,7 +183,7 @@ local locked: { [string]: { owner: number, raider: number } } = {}
 -- when the owner leaves.
 local lastLoss: { [number]: { at: number, serverAt: number } } = {}
 -- What each den's LiveProtected / LiveGrabReadyAt attributes show (written on change only).
-local shownDen: { [number]: { protected: boolean?, readyAt: number? } } = {}
+local shownDen: { [number]: { protected: boolean?, readyAt: number?, shieldUntil: number? } } = {}
 local prompts: { [BasePart]: ProximityPrompt } = {}
 local windows: { [Player]: { start: number, count: number } } = {}
 local standIns: { [number]: StandIn } = {} -- plot -> stand-in; stays empty outside Studio
@@ -278,12 +301,24 @@ local function refreshDen(plot: number)
 	local protected = if ownerProfile then RaidRules.liveProtected(ownerProfile, os.time()) else nil
 	local loss = if ownerUserId then lastLoss[ownerUserId] else nil
 	local readyAt = if loss then RaidRules.liveGrabReadyAt(loss.serverAt) else nil
+	-- Pads shown (and usable, through Economy.usablePadCount) follow the owner's den level (P2.3).
+	DenWorldService.setShownPads(plot, WorldKit.shownPads(if ownerProfile then ownerProfile.denLevel else 1))
+	-- The new-player shield (D-063) on the server clock, whole seconds; absent once it is over.
+	local shieldLeft = if ownerProfile then RaidRules.newPlayerShieldUntil(ownerProfile) - os.time() else 0
+	local shieldUntil = if shieldLeft > 0 then math.ceil(workspace:GetServerTimeNow() + shieldLeft) else nil
 	local shown = shownDen[plot]
-	if not shown or shown.protected ~= protected or shown.readyAt ~= readyAt then
-		shownDen[plot] = { protected = protected, readyAt = readyAt }
+	if
+		not shown
+		or shown.protected ~= protected
+		or shown.readyAt ~= readyAt
+		or (shown.shieldUntil == nil) ~= (shieldUntil == nil)
+		or (shown.shieldUntil and shieldUntil and math.abs(shown.shieldUntil - shieldUntil) > 1)
+	then
+		shownDen[plot] = { protected = protected, readyAt = readyAt, shieldUntil = shieldUntil }
 		local model = DenWorldService.getModel(plot)
 		model:SetAttribute("LiveProtected", protected)
 		model:SetAttribute("LiveGrabReadyAt", readyAt)
+		model:SetAttribute("NewPlayerShieldUntil", shieldUntil)
 	end
 end
 
@@ -344,7 +379,7 @@ local function checkGrab(player: Player, plot: number, padIndex: number): (boole
 		ownerProfile = ownerProfile,
 		lockdownBlocked = lockdownBlocks(player, plot),
 		padIndex = padIndex,
-		carrying = carries[player] ~= nil,
+		carrying = carries[player] ~= nil or TutorialDen.isCarrying(player),
 		isLocked = function(uid: string): boolean
 			return ownerUserId ~= nil and isLocked(ownerUserId, uid)
 		end,
@@ -378,42 +413,6 @@ local function hidePadModel(plot: number, padIndex: number)
 	end
 end
 
-local function buildProp(root: BasePart, species: Types.CritterSpecies): BasePart
-	local prop = Instance.new("Part")
-	prop.Name = "CarriedCritter"
-	prop.Shape = Enum.PartType.Ball
-	prop.Size = Vector3.one * 2
-	prop.Color = Color3.fromHex(species.palette[1])
-	prop.Material = Enum.Material.Neon
-	prop.CanCollide = false
-	prop.CanTouch = false
-	prop.CanQuery = false
-	prop.CastShadow = false
-	prop.Massless = true
-	prop.CFrame = root.CFrame * CFrame.new(0, 4.5, 0)
-	local weld = Instance.new("WeldConstraint")
-	weld.Part0 = root
-	weld.Part1 = prop
-	weld.Parent = prop
-	local tag = Instance.new("BillboardGui")
-	tag.Size = UDim2.fromOffset(140, 28)
-	tag.StudsOffset = Vector3.new(0, 1.8, 0)
-	tag.MaxDistance = 60
-	tag.LightInfluence = 0
-	local label = Instance.new("TextLabel")
-	label.Size = UDim2.fromScale(1, 1)
-	label.BackgroundTransparency = 1
-	label.TextScaled = true
-	label.Font = Enum.Font.GothamBold
-	label.TextColor3 = prop.Color
-	label.TextStrokeTransparency = 0.4
-	label.Text = species.name
-	label.Parent = tag
-	tag.Parent = prop
-	prop.Parent = root.Parent
-	return prop
-end
-
 local function sendEnded(player: Player, raidId: string, escaped: boolean, speciesId: string)
 	if player.Parent ~= nil then
 		local payload: Net.RaidEnd = { raidId = raidId, escaped = escaped, speciesId = speciesId, glow = LIVE_GLOW }
@@ -442,6 +441,9 @@ local function drop(player: Player, carry: Carry, why: string)
 		clearCarrier(player, carry)
 		refreshUser(carry.defenderUserId)
 		sendEnded(player, "", false, carry.speciesId)
+		if carry.startedAt then
+			RaidEvents.liveEnded(player, false, carry.speciesId, os.clock() - carry.startedAt)
+		end
 	end)
 	if not ok then
 		warn(`[RaidService] cleanup after a drop failed: {err}`)
@@ -457,7 +459,7 @@ local function startCarry(
 	revengeRaidId: string?,
 	liveBaseRate: number
 )
-	local ownerUserId = ownerOf(plot)
+	local ownerUserId, ownerProfile = ownerOf(plot)
 	local species = CritterCatalog.get(critter.speciesId)
 	local root = rootOf(player)
 	local humanoid = humanoidOf(player)
@@ -467,7 +469,7 @@ local function startCarry(
 	end
 	-- Everything that can fail before the lock is taken happens first: a broken prop can never
 	-- leave a critter locked.
-	local prop = buildProp(root, species)
+	local prop = CarryProp.attach(root, species, critter.mutation)
 	local walkSpeed = RaidRules.carryWalkSpeed(StarterPlayer.CharacterWalkSpeed, species.weight)
 	local carry: Carry = {
 		defenderUserId = ownerUserId,
@@ -504,6 +506,8 @@ local function startCarry(
 		drop(player, carry, "start failed")
 		return
 	end
+	carry.startedAt = os.clock()
+	RaidEvents.liveStarted(player, ownerProfile, revengeRaidId) -- never yields or throws
 	local tag = if revengeRaidId then ` (revenge {revengeRaidId})` else ""
 	debugLog(`{player.Name} grabbed {species.id} from den {plot} pad {padIndex}{tag}`)
 end
@@ -541,7 +545,7 @@ function RaidService.cancelGrab(player: Player)
 end
 
 function RaidService.isCarrying(player: Player): boolean
-	return carries[player] ~= nil
+	return carries[player] ~= nil or TutorialDen.isCarrying(player)
 end
 
 -- Called every frame: a hold completes on the server's clock, with every check passing the
@@ -651,7 +655,14 @@ local function escape(player: Player, carry: Carry)
 		else
 			warn(`[RaidService] {line}`)
 		end
+		-- The raider hears first: nothing below (analytics, data's count) may delay or lose it.
 		pcall(sendEnded, player, raidId, escaped, speciesId)
+		if carry.startedAt then
+			RaidEvents.liveEnded(player, escaped, speciesId, os.clock() - carry.startedAt)
+		end
+		if escaped then
+			RaidEvents.succeeded(raiderUserId, raidId) -- the count and the opt-in prompt (P2.7)
+		end
 	end)
 end
 
@@ -672,11 +683,18 @@ local function stepCarry(player: Player, carry: Carry)
 	local delta = pos - carry.lastPos
 	local myPlot = DenWorldService.getPlot(player)
 	local insideDefenderDen = DenWorldService.isInsideDen(carry.plot, pos)
+	-- Gear (P2.10): a speed coil raises the set speed and the budget's allowance (until its grace
+	-- ends); smoke shrinks the owner's tag range.
+	local setSpeed, allowedSpeed = Gear.speeds(player, carry.walkSpeed, true)
+	local humanoid = humanoidOf(player)
+	if humanoid and humanoid.WalkSpeed ~= setSpeed then
+		humanoid.WalkSpeed = setSpeed
+	end
 	local ownerGap = if ownerRoot then ownerRoot.Position - pos else nil
 	local outcome, budget, crossedStreet = RaidRules.carryStep({
 		moved = Vector3.new(delta.X, 0, delta.Z).Magnitude,
 		dt = now - carry.lastAt,
-		walkSpeed = carry.walkSpeed,
+		walkSpeed = allowedSpeed,
 		budget = carry.budget,
 		height = pos.Y - carry.floorY,
 		insideOwnDen = myPlot ~= nil and DenWorldService.isInsideDen(myPlot, pos),
@@ -685,6 +703,7 @@ local function stepCarry(player: Player, carry: Carry)
 		crossedStreet = carry.crossedStreet,
 		lockdownActive = lockdownActive(carry.plot),
 		ownerDistance = if ownerGap then Vector3.new(ownerGap.X, 0, ownerGap.Z).Magnitude else nil,
+		tagRange = Gear.liveTagRange(pos),
 	})
 	carry.lastPos, carry.lastAt, carry.wasInsideDefenderDen = pos, now, insideDefenderDen
 	carry.budget, carry.crossedStreet = budget, crossedStreet
@@ -750,6 +769,9 @@ function RaidService.onAsyncEscape(run: AsyncRaid.Escape): RaidRules.EscapeOutco
 	if status == "Committed" and player then
 		pcall(IncomeService.refresh, player)
 	end
+	if outcome.escaped then
+		RaidEvents.succeeded(run.raiderUserId, run.raidId) -- credited only; a pending escape is not counted
+	end
 	local said = if status == "Committed"
 		then `moved {outcome.speciesId or "no critter"} and {outcome.glow} Glow`
 		elseif status == "InFlight" then `in flight ({reason}); it lands on its own`
@@ -776,6 +798,8 @@ local function ensurePrompt(plot: number, padIndex: number, pad: BasePart): Prox
 	created.HoldDuration = Config.LiveRaid.grabHoldSeconds + HOLD_GRACE
 	created.MaxActivationDistance = PROMPT_DISTANCE
 	created.RequiresLineOfSight = false
+	-- Pads sit 6 studs apart: show only the nearest F prompt (one tap target on phones).
+	created.Exclusivity = Enum.ProximityPromptExclusivity.OnePerButton
 	created.Enabled = false
 	created.PromptButtonHoldBegan:Connect(function(player: Player)
 		RaidService.requestGrab(player, plot, padIndex)
@@ -797,6 +821,7 @@ local function denClosed(ownerUserId: number, ownerProfile: PlayerProfile): bool
 	local now = os.time()
 	local loss = lastLoss[ownerUserId]
 	return RaidRules.liveProtected(ownerProfile, now)
+		or RaidRules.newPlayerShielded(ownerProfile, now)
 		or (loss ~= nil and now < RaidRules.liveGrabReadyAt(loss.at))
 		or (inFlight(ownerUserId, 0)) > 0
 end
@@ -808,9 +833,12 @@ local function syncPrompts()
 	for plot = 1, Plots.Layout.plotCount do
 		local ownerUserId, ownerProfile = ownerOf(plot)
 		local open = on and ownerUserId ~= nil and ownerProfile ~= nil and not denClosed(ownerUserId, ownerProfile)
-		for padIndex, pad in DenWorldService.getPads(plot) do
-			local prompt = ensurePrompt(plot, padIndex, pad)
-			local critter = if ownerProfile then RaidRules.padCritter(ownerProfile, padIndex) else nil
+		-- Only the shown pads, and the profile's critters walked once per den, not once per pad.
+		local byPad = if ownerProfile then RaidRules.padCritters(ownerProfile) else {}
+		local pads = DenWorldService.getPads(plot)
+		for padIndex = 1, DenWorldService.getShownPadCount(plot) do
+			local prompt = ensurePrompt(plot, padIndex, pads[padIndex])
+			local critter = byPad[padIndex]
 			local species = if critter then CritterCatalog.get(critter.speciesId) else nil
 			prompt.Enabled = open and species ~= nil and not isLocked(ownerUserId :: number, (critter :: Critter).uid)
 			prompt.ObjectText = if species then species.name else ""
@@ -851,6 +879,7 @@ local function describe(): string
 		lockCount += 1
 	end
 	table.insert(parts, `{lockCount} critter lock(s)`)
+	table.insert(parts, TutorialDen.describe())
 	if lastEscape then
 		table.insert(parts, `last escape: {lastEscape}`)
 	end
@@ -943,6 +972,17 @@ function RaidService.start()
 			end
 		end
 	)
+	-- The guided first steal (P2.6r). A throw here must never stop raids.
+	local tutorialStarted, tutorialError = pcall(TutorialDen.start, {
+		rootOf = rootOf,
+		busy = function(player: Player): boolean
+			return carries[player] ~= nil or AsyncRaid.isRaiding(player)
+		end,
+		raidEnded = raidEnded,
+	})
+	if not tutorialStarted then
+		warn(`[RaidService] tutorial den failed to start (raids go on): {tutorialError}`)
+	end
 	-- GetReplay; AsyncRaid records and saves (P1.4b). A throw here must never stop async raids.
 	local replayStarted, replayError = pcall(ReplayStore.start, remotes :: Folder)
 	if not replayStarted then
@@ -955,6 +995,23 @@ function RaidService.start()
 		remotes = remotes :: Folder,
 		onEscape = RaidService.onAsyncEscape,
 	})
+	-- Gear (P2.10). A throw here must never stop raids.
+	local gearStarted, gearError = pcall(Gear.start, {
+		remotes = remotes :: Folder,
+		rootOf = rootOf,
+		liveAllowed = function(): boolean
+			return liveAllowed(false)
+		end,
+		isCarryingLive = RaidService.isCarrying,
+		asyncOf = AsyncRaid.gearContext,
+		ownerRootOf = function(plot: number): BasePart?
+			local _, _, root = ownerOf(plot)
+			return root
+		end,
+	})
+	if not gearStarted then
+		warn(`[RaidService] gear failed to start (raids go on, no gear): {gearError}`)
+	end
 	if RunService:IsStudio() then
 		local TestHook = require(RaidFolder.TestHook)
 		TestHook.install({
@@ -966,12 +1023,13 @@ function RaidService.start()
 	end
 
 	local carryClock, promptClock = 0, PROMPT_TICK
+	-- Nothing runs every frame: holds, carries and Lockdown at 10 Hz, prompts and den display at 2 Hz.
 	RunService.Heartbeat:Connect(function(dt: number)
-		guard("holds", stepHolds)
 		carryClock += dt
 		promptClock += dt
 		if carryClock >= CARRY_TICK then
 			carryClock = 0
+			guard("holds", stepHolds)
 			guard("lockdown", Lockdown.step)
 			guard("carries", stepCarries)
 		end

@@ -13,6 +13,18 @@ local process = require("@lune/process")
 
 local SPECS: { { name: string, load: () -> { [string]: () -> () } } } = {
 	{
+		name = "AssetPrompts",
+		load = function()
+			return require("./specs/AssetPrompts.spec")
+		end,
+	},
+	{
+		name = "AssetKit",
+		load = function()
+			return require("./specs/AssetKit.spec")
+		end,
+	},
+	{
 		name = "Catalog",
 		load = function()
 			return require("./specs/Catalog.spec")
@@ -31,9 +43,63 @@ local SPECS: { { name: string, load: () -> { [string]: () -> () } } } = {
 		end,
 	},
 	{
+		name = "GearMath",
+		load = function()
+			return require("./specs/GearMath.spec")
+		end,
+	},
+	{
+		name = "InventoryMath",
+		load = function()
+			return require("./specs/InventoryMath.spec")
+		end,
+	},
+	{
+		name = "SettingsState",
+		load = function()
+			return require("./specs/SettingsState.spec")
+		end,
+	},
+	{
+		name = "ShopMath",
+		load = function()
+			return require("./specs/ShopMath.spec")
+		end,
+	},
+	{
+		name = "CritterVisuals",
+		load = function()
+			return require("./specs/CritterVisuals.spec")
+		end,
+	},
+	{
+		name = "Purchases",
+		load = function()
+			return require("./specs/Purchases.spec")
+		end,
+	},
+	{
+		name = "PurchaseSource",
+		load = function()
+			return require("./specs/PurchaseSource.spec")
+		end,
+	},
+	{
+		name = "OnboardingMath",
+		load = function()
+			return require("./specs/OnboardingMath.spec")
+		end,
+	},
+	{
 		name = "HudMath",
 		load = function()
 			return require("./specs/HudMath.spec")
+		end,
+	},
+	{
+		name = "HudLayout",
+		load = function()
+			return require("./specs/HudLayout.spec")
 		end,
 	},
 	{
@@ -67,6 +133,12 @@ local SPECS: { { name: string, load: () -> { [string]: () -> () } } } = {
 		end,
 	},
 	{
+		name = "GearRules",
+		load = function()
+			return require("./specs/GearRules.spec")
+		end,
+	},
+	{
 		name = "Replay",
 		load = function()
 			return require("./specs/Replay.spec")
@@ -79,15 +151,63 @@ local SPECS: { { name: string, load: () -> { [string]: () -> () } } } = {
 		end,
 	},
 	{
+		name = "NotificationRules",
+		load = function()
+			return require("./specs/NotificationRules.spec")
+		end,
+	},
+	{
 		name = "Plots",
 		load = function()
 			return require("./specs/Plots.spec")
 		end,
 	},
 	{
+		name = "WorldKit",
+		load = function()
+			return require("./specs/WorldKit.spec")
+		end,
+	},
+	{
 		name = "Profile",
 		load = function()
 			return require("./specs/Profile.spec")
+		end,
+	},
+	{
+		name = "Settings",
+		load = function()
+			return require("./specs/Settings.spec")
+		end,
+	},
+	{
+		name = "Onboarding",
+		load = function()
+			return require("./specs/Onboarding.spec")
+		end,
+	},
+	{
+		name = "OnboardingEgg",
+		load = function()
+			return require("./specs/OnboardingEgg.spec")
+		end,
+	},
+	{
+		name = "TutorialGrant",
+		load = function()
+			return require("./specs/TutorialGrant.spec")
+		end,
+	},
+	{
+		name = "RaidOnboarding",
+		load = function()
+			return require("./specs/RaidOnboarding.spec")
+		end,
+	},
+	{
+		name = "RateLimit",
+		load = function()
+			return require("./specs/RateLimit.spec")
 		end,
 	},
 	{
@@ -118,6 +238,18 @@ local SPECS: { { name: string, load: () -> { [string]: () -> () } } } = {
 		name = "TestSessions",
 		load = function()
 			return require("./specs/TestSessions.spec")
+		end,
+	},
+	{
+		name = "Analytics",
+		load = function()
+			return require("./specs/Analytics.spec")
+		end,
+	},
+	{
+		name = "AnalyticsServiceSource",
+		load = function()
+			return require("./specs/AnalyticsServiceSource.spec")
 		end,
 	},
 	{

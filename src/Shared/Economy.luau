@@ -23,6 +23,10 @@
 	accrue internally (collect without a factor, place, autoPlace, upgradeDen, buyEgg) use factor
 	1, so a server running a boost accrues with the factor first; their internal accrue is then a
 	no-op (no time has passed).
+
+	On the server this rule is kept by one helper (P2.8): IncomeService.accrue / collect /
+	setGlowInputs, built on the GlowFactorState functions below (accrueBoosted, collectBoosted,
+	changeGlowInputs). Server code never calls accrue or collect directly (a source guard checks).
 ]]
 
 local Types = require("./Types")
@@ -179,6 +183,316 @@ function Economy.collect(profile: PlayerProfile, now: number, factor: number?): 
 	return amount
 end
 
+-- Glow factor tracker (P2.8; decisions D-030, D-032, D-061) ---------------------------------------
+--[[
+	The pure half of the server's one Glow-factor helper (IncomeService's accrue, collect and
+	setGlowInputs). One GlowFactorState per player in the server holds the inputs their factor is
+	made of. The factor is never stored: it is derived from the inputs at each moment, and the
+	inputs change only through changeGlowInputs, which accrues at the OLD inputs first. So no
+	elapsed time is ever paid at a factor that was not in effect during it.
+
+	  - Joining: the first accrue of a newly loaded profile (`joined` false) pays the offline gap
+	    (storedUpdatedAt to now) at offlineGlowFactor: 1 unless GlowSettings.vipBoostsOffline
+	    (D-061 (2): off). Lantern Night never applies offline.
+	  - Lantern Night ends on its own: `lanternNightUntil` is the server's end time, and an
+	    accrue that spans it pays the boosted factor up to it and the unboosted one after.
+	  - Fail closed: a player starts with paidRandomRestricted = nil (unknown), so their factor
+	    is 1 until PolicyService answers false. A bad input value falls to its safe default.
+]]
+
+export type GlowInputs = {
+	vip: boolean, -- owns the VIP pass (MarketplaceService)
+	paidRandomRestricted: boolean?, -- PolicyService ArePaidRandomItemsRestricted; nil = unknown
+	lanternNightUntil: number, -- unix seconds the server's Lantern Night ends; 0 = none
+}
+
+export type GlowFactorState = {
+	inputs: GlowInputs,
+	joined: boolean, -- the offline gap of the loaded profile is paid
+}
+
+-- Server-wide settings: Config.Flags.purchases and Config.Purchases.vipBoostsOffline.
+export type GlowSettings = {
+	purchasesEnabled: boolean,
+	vipBoostsOffline: boolean,
+}
+
+-- A change to some of a player's inputs. Fields left nil keep their value, so
+-- `paidRandomRestricted` can be set to true or false but never back to unknown.
+export type GlowInputChange = {
+	vip: boolean?,
+	paidRandomRestricted: boolean?,
+	lanternNightUntil: number?,
+}
+
+-- A fresh state: no VIP, policy unknown (factor 1), no Lantern Night, offline gap not yet paid.
+function Economy.newGlowFactorState(): GlowFactorState
+	return {
+		inputs = { vip = false, paidRandomRestricted = nil, lanternNightUntil = 0 },
+		joined = false,
+	}
+end
+
+local function isTime(value: any): boolean
+	return type(value) == "number" and value == value and value >= 0 and value < math.huge
+end
+
+local function lanternUntil(state: GlowFactorState): number
+	local untilAt = state.inputs.lanternNightUntil
+	return if isTime(untilAt) then untilAt else 0
+end
+
+local function onlineFactor(state: GlowFactorState, lanternNight: boolean, settings: GlowSettings): number
+	return Economy.glowBoostFactor({
+		vip = state.inputs.vip == true,
+		lanternNight = lanternNight,
+		paidRandomRestricted = state.inputs.paidRandomRestricted,
+		purchasesEnabled = settings.purchasesEnabled == true,
+	})
+end
+
+-- The factor for income earned while offline: VIP only, and only when settings.vipBoostsOffline.
+function Economy.offlineGlowFactor(state: GlowFactorState, settings: GlowSettings): number
+	if settings.vipBoostsOffline ~= true then
+		return 1
+	end
+	return onlineFactor(state, false, settings)
+end
+
+-- The online factor in effect at time `at` (for display; accrual goes through accrueBoosted).
+function Economy.glowFactorAt(state: GlowFactorState, at: number, settings: GlowSettings): number
+	return onlineFactor(state, at < lanternUntil(state), settings)
+end
+
+--[[
+	Accrues a loaded profile at the player's own factor. The first call for a newly loaded
+	profile pays the offline gap at offlineGlowFactor and marks the state joined; later calls pay
+	the online factor, split at the Lantern Night end when the period spans it. Returns Glow added.
+]]
+function Economy.accrueBoosted(
+	state: GlowFactorState,
+	profile: PlayerProfile,
+	now: number,
+	settings: GlowSettings
+): number
+	if now ~= now then
+		return 0
+	end
+	if not state.joined then
+		state.joined = true
+		return Economy.accrue(profile, now, Economy.offlineGlowFactor(state, settings))
+	end
+	local added = 0
+	local untilAt = lanternUntil(state)
+	if untilAt > profile.storedUpdatedAt and untilAt < now then
+		added += Economy.accrue(profile, untilAt, onlineFactor(state, true, settings))
+	end
+	added += Economy.accrue(profile, now, onlineFactor(state, profile.storedUpdatedAt < untilAt, settings))
+	return added
+end
+
+-- accrueBoosted, then banks whole stored Glow into `glow`. Returns the amount banked.
+function Economy.collectBoosted(
+	state: GlowFactorState,
+	profile: PlayerProfile,
+	now: number,
+	settings: GlowSettings
+): number
+	Economy.accrueBoosted(state, profile, now, settings)
+	return Economy.collect(profile, now) -- its own accrue is a no-op: no time has passed
+end
+
+--[[
+	The only way a player's factor changes. Accrues `profile` (when given: the player's profile
+	loaded in this server) at the OLD inputs up to `now`, then applies `change`. A bad value fails
+	closed: vip -> false, paidRandomRestricted -> nil (unknown = restricted), lanternNightUntil ->
+	0. A NaN `now` changes nothing. Returns the Glow accrued at the old inputs.
+]]
+function Economy.changeGlowInputs(
+	state: GlowFactorState,
+	profile: PlayerProfile?,
+	now: number,
+	change: GlowInputChange,
+	settings: GlowSettings
+): number
+	if now ~= now or type(change) ~= "table" then
+		return 0
+	end
+	local added = if profile then Economy.accrueBoosted(state, profile, now, settings) else 0
+	local inputs = state.inputs
+	if change.vip ~= nil then
+		inputs.vip = change.vip == true
+	end
+	if change.paidRandomRestricted ~= nil then
+		local restricted: any = change.paidRandomRestricted
+		inputs.paidRandomRestricted = if type(restricted) == "boolean" then restricted else nil
+	end
+	if change.lanternNightUntil ~= nil then
+		local untilAt: any = change.lanternNightUntil
+		inputs.lanternNightUntil = if isTime(untilAt) then untilAt else 0
+	end
+	return added
+end
+
+-- When a Lantern Night bought at `now` ends: a running one (ending after `now`) is extended by a
+-- full Config.Boosts.lanternNightSeconds, otherwise one starts now. The bonus never stacks:
+-- +50% stays +50%, only the end moves.
+function Economy.extendLanternNight(endsAt: number, now: number): number
+	local from = if isTime(endsAt) and endsAt > now then endsAt else now
+	return from + Config.Boosts.lanternNightSeconds
+end
+
+-- The Robux catalog (P2.8; D-028, D-029, D-061) ----------------------------------------------------
+
+-- One Config.Purchases entry (a pass or a product).
+export type CatalogItem = {
+	id: number, -- Creator Dashboard id; 0 = not created yet
+	price: number,
+	robuxLinked: boolean,
+	offerRestricted: boolean,
+	kind: string?, -- products only: one of PRODUCT_KINDS
+	accessoryId: string?, -- accessory products only
+}
+
+-- What the server knows about one player's purchase policy.
+export type PurchasePolicy = {
+	paidRandomRestricted: boolean?, -- nil = PolicyService has not answered (counts as restricted)
+	purchasesEnabled: boolean, -- Config.Flags.purchases
+}
+
+-- Product kinds a launch product may have. None is random and none grants Glow (D-028, D-029).
+Economy.PRODUCT_KINDS = table.freeze({ "shield", "lanternNight", "eventPass", "accessory" })
+
+local function isCreated(item: any): boolean
+	return type(item) == "table" and type(item.id) == "number" and item.id > 0 and item.id % 1 == 0
+end
+
+local function allowedFor(item: any, policy: PurchasePolicy): boolean
+	return type(policy) == "table" and policy.purchasesEnabled == true and isCreated(item)
+end
+
+-- Whether the shop offers `item` to this player: purchases on, the item created, and either not
+-- Robux-linked, offered to restricted players, or the player's policy known unrestricted.
+function Economy.purchaseOffered(item: CatalogItem, policy: PurchasePolicy): boolean
+	if not allowedFor(item, policy) then
+		return false
+	end
+	return item.robuxLinked ~= true or item.offerRestricted == true or policy.paidRandomRestricted == false
+end
+
+-- Whether an owned pass's perk applies: owned, purchases on, the item created, and, when it is
+-- Robux-linked, the player's policy known unrestricted (fail closed). VIP's Glow bonus is
+-- decided by glowBoostFactor instead; its non-Glow perks follow ownership.
+function Economy.perkActive(item: CatalogItem, owns: boolean, policy: PurchasePolicy): boolean
+	if owns ~= true or not allowedFor(item, policy) then
+		return false
+	end
+	return item.robuxLinked ~= true or policy.paidRandomRestricted == false
+end
+
+-- The Config.Purchases.products key and entry for a Creator Dashboard product id, or nil.
+function Economy.productById(productId: number): (string?, CatalogItem?)
+	if type(productId) ~= "number" or productId <= 0 or productId % 1 ~= 0 then
+		return nil, nil
+	end
+	for key, item in Config.Purchases.products :: any do
+		if item.id == productId then
+			return key, item
+		end
+	end
+	return nil, nil
+end
+
+--[[
+	ProcessReceipt's order of steps (P2.8), with the I/O passed in so a simulation can crash it
+	at any point. Returns the name of the Enum.ProductPurchaseDecision to answer:
+	  1. hasReceipt(): already granted, a redelivery. Grant nothing; "PurchaseGranted" once
+	     save() confirms a saved copy holding the receipt, else "NotProcessedYet".
+	  2. canGrant(): the product may be granted now (catalog, kill switch, policy, the grant
+	     itself possible). No: "NotProcessedYet", nothing written.
+	  3. record() (Profile.recordReceipt): false here is bad input, never a redelivery (step 1
+	     caught those): "NotProcessedYet", nothing granted.
+	  4. grant(), in the same step as record with no yield between.
+	  5. save(): a confirmed save whose data holds the receipt, and so the grant written in the
+	     same step. Only then "PurchaseGranted". A failed save is "NotProcessedYet", and the
+	     redelivery takes step 1.
+	Steps 1-4 must not yield. An error anywhere is the caller's "NotProcessedYet" (pcall).
+]]
+export type ReceiptDecision = "PurchaseGranted" | "NotProcessedYet"
+export type ReceiptSteps = {
+	hasReceipt: () -> boolean,
+	canGrant: () -> boolean,
+	record: () -> boolean,
+	grant: () -> boolean,
+	save: () -> boolean,
+}
+
+function Economy.processReceipt(steps: ReceiptSteps): ReceiptDecision
+	if steps.hasReceipt() == true then
+		return if steps.save() == true then "PurchaseGranted" else "NotProcessedYet"
+	end
+	if steps.canGrant() ~= true or steps.record() ~= true then
+		return "NotProcessedYet"
+	end
+	if steps.grant() ~= true then
+		-- Unreachable while canGrant matches grant (no yield between). Never acknowledged; the
+		-- caller logs it.
+		return "NotProcessedYet"
+	end
+	return if steps.save() == true then "PurchaseGranted" else "NotProcessedYet"
+end
+
+--[[
+	What the shop may show one player (P2.8c, GetShopOffers; D-061, D-065): every pass and product
+	`purchaseOffered` allows, minus passes the player owns (`owns(key)`, MarketplaceService) and
+	the event pass while no event runs (`catalog.currentEventId` ""). A restricted player, or one
+	whose policy is still unknown, is never shown a Robux-linked item unless its offerRestricted
+	says so. Passes first, then products, each sorted by key. Fresh tables. `catalog` has
+	Config.Purchases' shape (tests pass their own).
+]]
+function Economy.shopOffers(catalog: any, policy: PurchasePolicy, owns: ((key: string) -> boolean)?): { Net.ShopOffer }
+	local offers: { Net.ShopOffer } = {}
+	if type(catalog) ~= "table" then
+		return offers
+	end
+	local ownsPass: (key: string) -> boolean = owns or function(_key: string): boolean
+		return false
+	end
+	local function add(group: any, isPass: boolean)
+		if type(group) ~= "table" then
+			return
+		end
+		local keys: { string } = {}
+		for key in group do
+			if type(key) == "string" then
+				table.insert(keys, key)
+			end
+		end
+		table.sort(keys)
+		for _, key in keys do
+			local item = group[key]
+			local available = if isPass
+				then ownsPass(key) ~= true
+				else type(item) == "table"
+					and (
+						item.kind ~= "eventPass"
+						or (type(catalog.currentEventId) == "string" and catalog.currentEventId ~= "")
+					)
+			if available and Economy.purchaseOffered(item, policy) then
+				table.insert(offers, {
+					key = key,
+					kind = if isPass then "pass" else item.kind,
+					id = item.id,
+					price = item.price,
+				})
+			end
+		end
+	end
+	add(catalog.passes, true)
+	add(catalog.products, false)
+	return offers
+end
+
 -- Share of the storage cap currently filled, 0..1. Drives the "storage nearly full" notification.
 function Economy.storageFillShare(profile: PlayerProfile): number
 	local capAmount = Economy.denRate(profile) * Economy.storageCapSeconds(profile.denLevel)
@@ -186,6 +500,20 @@ function Economy.storageFillShare(profile: PlayerProfile): number
 		return 0
 	end
 	return math.clamp(profile.stored / capAmount, 0, 1)
+end
+
+-- stored / storage cap, not clamped (it passes 1 when the cap shrank under stored Glow): the
+-- glow_collected analytics field. 0 for an empty cap or a value that is not a finite number >= 0.
+function Economy.storageFillRaw(profile: PlayerProfile): number
+	local capAmount = Economy.storageCap(profile)
+	if not (capAmount > 0) then
+		return 0
+	end
+	local share = profile.stored / capAmount
+	if share ~= share or share < 0 or share == math.huge then
+		return 0
+	end
+	return share
 end
 
 -- Cost to upgrade from `level` to `level + 1`, or nil at max level.
@@ -335,12 +663,25 @@ function Economy.vaultCount(profile: PlayerProfile): number
 	return count
 end
 
+-- Vault slots the player can fill: the saved `vaultSlots` (1 + rebirths) plus `extraVaultSlots`
+-- (a whole number >= 0, such as an active vault slot pass; anything else counts as 0).
+function Economy.vaultCapacity(profile: PlayerProfile, extraVaultSlots: number?): number
+	local extra = extraVaultSlots
+	if type(extra) ~= "number" or extra ~= extra or extra < 0 or extra % 1 ~= 0 or extra == math.huge then
+		extra = 0
+	end
+	return profile.vaultSlots + (extra :: number)
+end
+
 --[[
 	Moves an owned critter to a Pad (with `padIndex`), the Vault or Inventory. A critter moved
 	onto an occupied pad swaps with the occupant, which takes the mover's old spot, so no slot
 	limit can be broken by a swap. Guard placement is not available yet (no guard slots exist).
 	`isLocked(uid)` marks critters that must not move (a raider is carrying them): a placement
 	never moves a locked critter, neither as the mover nor as a swap's displaced occupant.
+	`extraVaultSlots` (default 0) adds vault slots that are not saved, such as the vault slot pass
+	while its perk is active (vaultCapacity). A critter already in the Vault is never moved out
+	when the capacity drops; it only stops new ones going in.
 	Accrues first. Returns false and a reason, without changing anything, if the move is invalid.
 ]]
 function Economy.place(
@@ -350,7 +691,8 @@ function Economy.place(
 	padIndex: number?,
 	physicalPads: number,
 	now: number,
-	isLocked: ((uid: string) -> boolean)?
+	isLocked: ((uid: string) -> boolean)?,
+	extraVaultSlots: number?
 ): (boolean, string?)
 	local critter = profile.critters[uid]
 	if not critter then
@@ -370,7 +712,8 @@ function Economy.place(
 			return false, "pad is busy"
 		end
 	elseif placement == "Vault" then
-		if critter.placement ~= "Vault" and Economy.vaultCount(profile) >= profile.vaultSlots then
+		local capacity = Economy.vaultCapacity(profile, extraVaultSlots)
+		if critter.placement ~= "Vault" and Economy.vaultCount(profile) >= capacity then
 			return false, "vault is full"
 		end
 	elseif placement ~= "Inventory" then
@@ -450,6 +793,62 @@ function Economy.upgradeDen(profile: PlayerProfile, now: number): (boolean, stri
 end
 
 --[[
+	Gear purchase (P2.10 handoff, D-068): buys a gear item (level 0 -> 1) or upgrades it one level
+	with banked Glow. Never Robux.
+
+	The rules it needs live in GearRules and Profile, which this module cannot require (they
+	require RaidRules, which requires Economy). So the caller passes them in as `shop`; the server
+	and the tests pass the real ones:
+	  { isGearId = Profile.isGearId, level = Profile.gearLevel, setLevel = Profile.setGearLevel,
+	    upgradeCost = GearRules.upgradeCost,
+	    switchedOn = function(id) return GearRules.switchedOn(Config.Gear, id) end }
+
+	Checks, first failure wins, before anything changes: a finite `now`, a known gear id, the
+	gear's kill switch (Config.Gear.enabled, or the item's own), not at max level (upgradeCost
+	nil), a usable price, and enough banked Glow (a NaN balance is never enough). Then it accrues
+	(factor 1: no-op on the server, which accrued through the helper with the same `now`), writes
+	the new level and spends the price, in one call that never yields.
+	Returns true, nil and the Glow spent; or false and a reason with no Glow spent and no level
+	changed (only a refused setLevel, after the accrue, can have moved storage forward).
+]]
+export type GearShop = {
+	isGearId: (value: any) -> boolean,
+	level: (profile: PlayerProfile, gearId: any) -> number,
+	setLevel: (profile: PlayerProfile, gearId: any, level: number) -> boolean,
+	upgradeCost: (gearId: any, level: any) -> number?,
+	switchedOn: (gearId: any) -> boolean,
+}
+
+function Economy.buyGear(profile: PlayerProfile, gearId: any, now: number, shop: GearShop): (boolean, string?, number?)
+	if type(now) ~= "number" or now ~= now or now == math.huge or now == -math.huge then
+		return false, "bad time", nil
+	end
+	if not shop.isGearId(gearId) then
+		return false, "unknown gear", nil
+	end
+	if shop.switchedOn(gearId) ~= true then
+		return false, "gear is switched off", nil
+	end
+	local level = shop.level(profile, gearId)
+	local cost = shop.upgradeCost(gearId, level)
+	if cost == nil then
+		return false, "gear is at max level", nil
+	end
+	if type(cost) ~= "number" or not (cost > 0) or cost == math.huge then
+		return false, "no price", nil -- a corrupt price overlay: never free, never NaN
+	end
+	if not (profile.glow >= cost) then
+		return false, "not enough Glow", nil
+	end
+	Economy.accrue(profile, now)
+	if shop.setLevel(profile, gearId, level + 1) ~= true then
+		return false, "level not written", nil
+	end
+	profile.glow -= cost
+	return true, nil, cost
+end
+
+--[[
 	Rescue egg (decision D-004): a player with no critters at all and not enough Glow (banked plus
 	stored) for an egg gets their next egg free. This is how a new player starts (Profile.new gives
 	0 Glow and no critters), and it means nobody can be raided into a dead end. It cannot be
@@ -468,9 +867,49 @@ function Economy.isRescueEgg(profile: PlayerProfile): boolean
 		and math.floor(profile.glow + profile.stored) < Economy.eggPrice(profile.denLevel)
 end
 
+--[[
+	Onboarding's second egg (decision D-070, issue #146). What a paid egg costs this player now:
+	Config.Onboarding.buyEggPrice while their next onboarding step is ONBOARDING_EGG_STEP, else
+	eggPrice(denLevel). Buying that egg completes the step (IncomeService), and steps only move
+	forward, so the discount is one egg per player, ever.
+
+	`onboarding` is Profile.onboardingStatus(profile) on the server (Economy cannot require
+	Profile: a cycle), or the client's last OnboardingStatus for a price label. Normal price for
+	nil (no status), a finished or skipped onboarding (old saves read as finished), any other next
+	step, or a malformed status (NaN step included). The discount never raises the price, and a
+	bad Config value (NaN, negative, fractional) falls back to the normal price.
+]]
+Economy.ONBOARDING_EGG_STEP = "buyEgg"
+
+function Economy.paidEggPrice(denLevel: number, onboarding: Net.OnboardingStatus?): number
+	local normal = Economy.eggPrice(denLevel)
+	local status: any = onboarding
+	if
+		type(status) ~= "table"
+		or status.complete ~= false
+		or status.nextStepId ~= Economy.ONBOARDING_EGG_STEP
+		or type(status.step) ~= "number"
+		or status.step ~= status.step
+	then
+		return normal
+	end
+	local discounted: any = Config.Onboarding.buyEggPrice
+	if
+		type(discounted) ~= "number"
+		or discounted ~= discounted
+		or discounted < 0
+		or discounted ~= math.floor(discounted)
+		or not (discounted < normal)
+	then
+		return normal
+	end
+	return discounted
+end
+
 -- What the next egg costs this player in banked Glow (0 for a rescue egg). Accrue first.
-function Economy.eggCost(profile: PlayerProfile): number
-	return if Economy.isRescueEgg(profile) then 0 else Economy.eggPrice(profile.denLevel)
+-- `onboarding` as for paidEggPrice: pass Profile.onboardingStatus(profile) on the server.
+function Economy.eggCost(profile: PlayerProfile, onboarding: Net.OnboardingStatus?): number
+	return if Economy.isRescueEgg(profile) then 0 else Economy.paidEggPrice(profile.denLevel, onboarding)
 end
 
 -- Tier odds of the rescue egg's fixed table: Common, always.
@@ -489,17 +928,24 @@ end
 
 --[[
 	Buys and hatches one egg. Accrues first, so the rescue check sees every Glow earned so far.
-	A paid egg costs eggPrice from banked Glow and rolls a tier capped at roll.maxTier; a rescue
-	egg is free, rolls Common only and is marked untradeable. Either way a species is rolled within
-	the tier and the critter goes on the first free usable pad, or in Inventory if none.
+	A paid egg costs paidEggPrice(denLevel, onboarding) from banked Glow (the onboarding price
+	while the next step is "buyEgg", D-070; the server passes Profile.onboardingStatus(profile)
+	and then completes that step) and rolls a tier capped at roll.maxTier; a rescue egg is free,
+	rolls Common only and is marked untradeable. Either way a species is rolled within the tier and
+	the critter goes on the first free usable pad, or in Inventory if none.
 	Returns the new critter, or nil and a reason with no Glow spent and no critter added (storage
 	may have been accrued, which changes no balance).
 ]]
-function Economy.buyEgg(profile: PlayerProfile, now: number, roll: EggRoll): (Critter?, string?)
+function Economy.buyEgg(
+	profile: PlayerProfile,
+	now: number,
+	roll: EggRoll,
+	onboarding: Net.OnboardingStatus?
+): (Critter?, string?)
 	Economy.accrue(profile, now)
 	local rescue = Economy.isRescueEgg(profile)
-	local cost = if rescue then 0 else Economy.eggPrice(profile.denLevel)
-	if profile.glow < cost then
+	local cost = if rescue then 0 else Economy.paidEggPrice(profile.denLevel, onboarding)
+	if not (profile.glow >= cost) then -- a NaN cost is refused too
 		return nil, "not enough Glow"
 	end
 	if profile.critters[roll.uid] ~= nil then
@@ -527,9 +973,68 @@ function Economy.buyEgg(profile: PlayerProfile, now: number, roll: EggRoll): (Cr
 	return critter, nil
 end
 
+--[[
+	Tutorial den critter (P2.6, decision D-064). The tutorial den next door has no defender
+	profile, so a successful tutorial steal is a grant, not an Escrow move. The grant is one fixed
+	Common (TUTORIAL_CRITTER_SPECIES), untradeable like a rescue-egg critter, and lands in
+	Inventory like any stolen critter (IncomeService's push then auto-places it, D-027).
+
+	At most once per player, ever. `claim` is the once-ever key: it must not yield and must return
+	true exactly once per player. The server passes DataService.advanceOnboarding(userId,
+	TUTORIAL_CLAIM_STEP), which moves onboarding forward only: it is true the first time the player
+	reaches that step and false forever after, and false for a save from before onboarding or a
+	skipped onboarding. The step and the critter are written in the same synchronous block, so they
+	land in the same profile save: a crash before that save loses both together (the player can
+	redo the tutorial), and a retry or a rejoin finds the step done and grants nothing.
+
+	Every check that can fail runs BEFORE `claim`, so a refused grant never spends the claim.
+	Returns the new critter, or nil and a reason with nothing written (the claim untouched unless
+	the reason is "already granted").
+]]
+Economy.TUTORIAL_CRITTER_SPECIES = "dusk_mouse"
+Economy.TUTORIAL_CLAIM_STEP = "stealHome"
+
+function Economy.grantTutorialCritter(
+	profile: PlayerProfile,
+	now: number,
+	uid: string,
+	claim: () -> boolean
+): (Critter?, string?)
+	if type(now) ~= "number" or now ~= now or now == math.huge or now == -math.huge then
+		return nil, "bad time"
+	end
+	if type(uid) ~= "string" or uid == "" then
+		return nil, "bad uid"
+	end
+	if profile.critters[uid] ~= nil then
+		return nil, "uid already exists" -- never overwrite a critter
+	end
+	local species = CritterCatalog.get(Economy.TUTORIAL_CRITTER_SPECIES)
+	if not species or species.tier ~= "Common" then
+		return nil, "no tutorial species"
+	end
+	if claim() ~= true then
+		return nil, "already granted"
+	end
+	local critter: Critter = {
+		uid = uid,
+		speciesId = species.id,
+		mutation = "None",
+		placement = "Inventory",
+		padIndex = nil,
+		acquiredAt = now,
+		stolenLockUntil = nil,
+		untradeable = true,
+	}
+	profile.critters[uid] = critter -- Inventory earns nothing, so no accrue is needed first
+	return critter, nil
+end
+
 -- The client's view of a den. Call accrue first so `stored` is current. Critters are copies,
--- ordered oldest first (then by uid) so the client gets a stable list.
-function Economy.denState(profile: PlayerProfile): Net.DenState
+-- ordered oldest first (then by uid) so the client gets a stable list. `vaultSlots` is
+-- vaultCapacity(profile, extraVaultSlots): the saved slots plus the vault slot pass's while its
+-- perk is active (the server passes it; nil or a bad value counts as 0).
+function Economy.denState(profile: PlayerProfile, extraVaultSlots: number?): Net.DenState
 	local critters: { Critter } = {}
 	for _, critter in profile.critters do
 		table.insert(critters, table.clone(critter))
@@ -548,6 +1053,7 @@ function Economy.denState(profile: PlayerProfile): Net.DenState
 		denLevel = profile.denLevel,
 		rebirths = profile.rebirths,
 		shieldUntil = profile.shieldUntil,
+		vaultSlots = Economy.vaultCapacity(profile, extraVaultSlots),
 		critters = critters,
 	}
 end

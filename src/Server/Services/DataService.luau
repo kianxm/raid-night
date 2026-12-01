@@ -22,12 +22,28 @@
 	If a profile cannot load, or the lock is lost mid-session, the player is kicked with a clear
 	message. The game never runs on a default profile.
 
+	Analytics (P2.9, AnalyticsService): a load opens the player's analytics session (and the
+	onboarding funnel's Join step for an account under 7 days old); a leave logs session_end
+	before EndSession, while the Player is still valid. Neither yields, throws or delays a join.
+	Every onboarding advance that wrote (a server event or an ack) logs onboarding_step once per
+	step it completed (P2.9b), after the write and fire-and-forget.
+
 	Public API (everything else is private):
 	  getProfile(userId)      the live profile for a player in THIS server, or nil
 	  onProfileLoaded(fn)     fn(player, profile) after a load; also runs for already-loaded ones
 	  onProfileReleasing(fn)  fn(userId, profile) right before the final save; must not yield
 	  markRaidLogSeen(userId, now)  sets the loaded profile's raidLogSeenAt to the server's now
-	                          (Profile.markRaidLogSeen: forward only). No-op if not loaded here
+	                          (Profile.markRaidLogSeen: forward only). No-op if not loaded here.
+	                          Logs raid_log_opened (entries newer than the last visit) first
+	  advanceOnboarding(userId, stepId)  a server event completed onboarding step stepId (a
+	                          "Server" step of Profile.ONBOARDING_STEPS): forward only, pushes
+	                          OnboardingChanged, logs onboarding_step per step completed (P2.9b).
+	                          Never yields. No-op if not loaded here (C6b)
+	  countSuccessfulRaid(userId, raidId)  RaidService, at an escape that moved loot: counts it
+	                          once per raidId on the raider's loaded profile
+	                          (Profile.countSuccessfulRaidOnce) and returns the new lifetime count,
+	                          or nil (not loaded here, bad raidId, or already counted). Never yields
+	                          or saves (C6c)
 	  saveNow(userId, confirm)  saves now and yields until a save whose written data passes
 	                          confirm(savedData) lands: (true) or (false, reason). Bounded: 3 tries
 	                          of up to 10 s, 2 s then 4 s backoff (about 36 s worst case). false is
@@ -59,6 +75,9 @@
 	                          reserved test id, held and saved like a player's, DataStore
 	                          persistence only, behind the StudioTestSessions switch. Also
 	                          ServerStorage.DataTestHook. See the last section.
+	  setGlowAccrue(accrue)   the Glow-factor helper's accrue (IncomeService.accrue, P2.8b), handed
+	                          over by EscrowService.start: DataService cannot require IncomeService.
+	                          Only the DataTestHook seed uses it, and it refuses until one is set
 
 	Studio memory switch (D-019). To play in Studio with API access on but save NOTHING, set a
 	boolean attribute on ServerStorage before pressing Play (Properties, or the command bar in
@@ -74,6 +93,10 @@
 	profile and drops the oldest, and MessageAsync retries forever, so sendMessage runs it on its
 	own thread and waits a bounded time. Messages are wake-ups, never the only record of anything:
 	EscrowService's records and recovery stay the source of truth.
+
+	Remotes (C6b; ReplicatedStorage.Remotes, named as in Shared/Net.luau; see "Settings and
+	onboarding" below): GetSettings, SaveSettings, GetOnboarding, AckOnboarding (RemoteFunctions)
+	and the OnboardingChanged push.
 ]]
 
 local DataStoreService = game:GetService("DataStoreService")
@@ -84,8 +107,12 @@ local RunService = game:GetService("RunService")
 local ServerStorage = game:GetService("ServerStorage")
 
 local ProfileStore = require(script.Parent.Parent.Packages.ProfileStore) :: any
+local Analytics = require(ReplicatedStorage.Shared.Analytics)
+local AnalyticsService = require(script.Parent.AnalyticsService)
 local Profile = require(ReplicatedStorage.Shared.Profile)
 local Types = require(ReplicatedStorage.Shared.Types)
+local Net = require(ReplicatedStorage.Shared.Net)
+local RateLimit = require(ReplicatedStorage.Shared.RateLimit)
 local Economy = require(ReplicatedStorage.Shared.Economy) -- Studio test-session seed only
 local CritterCatalog = require(ReplicatedStorage.Shared.CritterCatalog) -- Studio test-session seed only
 
@@ -116,6 +143,10 @@ local MEMORY_SWITCH = "StudioMemoryProfiles"
 local TEST_SESSION_SWITCH = "StudioTestSessions"
 local TEST_SEED_DEFAULT = 3 -- critters a DataTestHook "seed" adds when no count is given
 
+-- GetSettings and GetOnboarding wait this long for a joining player's profile, polling.
+local PROFILE_WAIT_SECONDS = 20
+local PROFILE_POLL_SECONDS = 0.5
+
 local DataService = {}
 
 -- A loaded session and the Player object it was loaded for. Removal ends a session only if it
@@ -135,6 +166,9 @@ local testSessions: { [number]: Session } = {}
 local testLoading: { [number]: true } = {}
 local testSessionListeners: { (number, PlayerProfile) -> () } = {}
 local installTestHook: () -> () -- Studio only; defined with the test sessions at the end
+local installRequests: () -> () -- the settings and onboarding remotes; defined with their handlers
+-- The Glow-factor helper's accrue (P2.8b), set by EscrowService.start (setGlowAccrue).
+local glowAccrue: ((profile: PlayerProfile, now: number) -> number)? = nil
 local messageListeners: { [string]: (number, any) -> () } = {}
 local rawProfiles: DataStore? = nil -- the profiles DataStore itself, for updateOffline only
 local memoryOnly = false -- Studio memory switch on: every profile is in ProfileStore's mock store
@@ -259,6 +293,7 @@ local function onPlayerAdded(player: Player)
 
 	sessions[userId] = { session = session, player = player }
 	print(`[DataService] loaded {userId} (schema {profile.schemaVersion}, glow {profile.glow})`)
+	AnalyticsService.sessionStarted(player, profile, os.time()) -- never yields or throws (P2.9)
 	-- Queued messages are handed over now, later ones after each save; only while active.
 	session:MessageHandler(function(message: any, processed: () -> ())
 		handleMessage(userId, message, processed)
@@ -274,6 +309,7 @@ local function onPlayerRemoving(player: Player)
 	-- A late removal of an older Player object for this user must not end their newer session.
 	if entry and entry.player == player then
 		sessions[player.UserId] = nil
+		AnalyticsService.sessionEnded(player, os.time()) -- session_end while the Player is valid (P2.9)
 		entry.session:EndSession() -- runs onProfileReleasing listeners, then saves and releases
 	end
 end
@@ -299,6 +335,8 @@ function DataService.start()
 	ProfileStore.OnCriticalToggle:Connect(function(isCritical: boolean)
 		warn(`[DataService] ProfileStore critical state: {isCritical}`)
 	end)
+
+	installRequests() -- before any load, so a joining client finds the remotes
 
 	Players.PlayerAdded:Connect(onPlayerAdded)
 	Players.PlayerRemoving:Connect(onPlayerRemoving)
@@ -383,7 +421,264 @@ function DataService.markRaidLogSeen(userId: number, now: number): boolean
 	if profile == nil then
 		return false
 	end
+	-- raid_log_opened (P2.9): entries newer than the last visit, read before the visit is marked.
+	AnalyticsService.track(userId, "raid_log_opened", {
+		entriesSinceLastVisit = Analytics.entriesSince(profile.raidLog, profile.raidLogSeenAt),
+	})
 	return Profile.markRaidLogSeen(profile, now)
+end
+
+-- The raid ids each loaded profile counted lately (Profile.newCountedRaids: weak keys, bounded).
+local countedRaids = Profile.newCountedRaids()
+
+--[[
+	RaidService only (P2.7 opt-in timing, C6c): raider `userId` escaped from raid `raidId` (the
+	escrow raidId) and the loot moved. Counts it on their profile loaded in this server, once per
+	raidId, so a retried escape never counts twice (Profile.countSuccessfulRaidOnce), and returns the
+	new lifetime count for NotificationService.onSuccessfulRaid (1 = the first). nil means nothing
+	was counted: the profile is not loaded here, raidId is not a raidId, or it was already counted.
+	Never yields and never forces a save: the count rides the next autosave or the final save.
+]]
+function DataService.countSuccessfulRaid(userId: number, raidId: string): number?
+	return Profile.countSuccessfulRaidOnce(countedRaids, DataService.getProfile(userId), raidId)
+end
+
+--[[
+	Settings and onboarding (C6b: P2.5, P2.6). Remotes in ReplicatedStorage.Remotes, named as in
+	Shared/Net.luau, made by start() before any profile loads:
+	  GetSettings   (RemoteFunction) () -> Net.Settings?: Profile.settingsOf, defaults filled in
+	  SaveSettings  (RemoteFunction) (settings) -> boolean: Profile.cleanSettings checks the
+	                untrusted table; all three settings are replaced
+	  GetOnboarding (RemoteFunction) () -> Net.OnboardingStatus? (Profile.onboardingStatus)
+	  AckOnboarding (RemoteFunction) (stepId) -> boolean: "Client" steps only, and only the next
+	                one (Profile.acknowledgeOnboarding)
+	  OnboardingChanged (RemoteEvent push) (Net.OnboardingStatus) after every step the player
+	                completes, by a server event (advanceOnboarding) or an AckOnboarding
+	Every request counts against its Net.Limits entry per player (RateLimit, on os.clock()). The two
+	reads wait up to PROFILE_WAIT_SECONDS for a joining player's profile, one wait per read per
+	player. Every time saved is the server's os.time(). Nothing here forces a save: settings and
+	onboarding are not critical, so they ride the next autosave or the final save on leave (never
+	saveNow, which costs a DataStore write and can wait half a minute).
+
+	SaveSettings over its limit is not dropped. The latest valid request is kept (one per player,
+	newest wins) and applied when the limit's window reopens, or by the onProfileReleasing listener
+	right before the final save if the player leaves first, so the player's last change lands. So a
+	player's settings change at most Net.Limits.SaveSettings + 1 times per window.
+]]
+local requestWindows: { [Player]: RateLimit.State } = setmetatable({}, { __mode = "k" }) :: any
+local waitingReads: { [Player]: { [string]: true } } = setmetatable({}, { __mode = "k" }) :: any
+local deferredSettings: { [number]: Net.Settings } = {} -- userId -> latest request over the limit
+local settingsFlushes: { [number]: true } = {} -- userId -> a deferred apply is scheduled
+local onboardingChanged: RemoteEvent? = nil
+
+-- Counts one request; true when it is within `limit` for this player.
+local function take(player: Player, name: string, limit: number): boolean
+	local state = requestWindows[player]
+	if state == nil then
+		state = {}
+		requestWindows[player] = state
+	end
+	return RateLimit.take(state, name, limit, os.clock())
+end
+
+-- The player's profile, waiting up to PROFILE_WAIT_SECONDS for it to load (a client asks as it
+-- starts, usually before its profile is ready). nil when it did not load in time, the player left,
+-- the server is closing, or this read is already waiting for this player.
+local function awaitProfile(player: Player, name: string): PlayerProfile?
+	local waiting = waitingReads[player]
+	if waiting == nil then
+		waiting = {}
+		waitingReads[player] = waiting
+	end
+	if waiting[name] then
+		return nil
+	end
+	waiting[name] = true
+	local ok, profile = pcall(function(): PlayerProfile?
+		local deadline = os.clock() + PROFILE_WAIT_SECONDS
+		local found = DataService.getProfile(player.UserId)
+		while found == nil and not isGone(player) and not closing and os.clock() < deadline do
+			task.wait(PROFILE_POLL_SECONDS)
+			found = DataService.getProfile(player.UserId)
+		end
+		return found
+	end)
+	waiting[name] = nil
+	return if ok and not isGone(player) then profile else nil
+end
+
+-- Tells the player their onboarding moved. Never yields, never errors (the step is already saved
+-- in the live profile; a lost push only delays the client until its next GetOnboarding).
+local function pushOnboarding(userId: number, profile: PlayerProfile)
+	local remote = onboardingChanged
+	local player = Players:GetPlayerByUserId(userId)
+	if remote == nil or player == nil or isGone(player) then
+		return
+	end
+	local ok, err = pcall(remote.FireClient, remote, player, Profile.onboardingStatus(profile))
+	if not ok then
+		warn(`[DataService] OnboardingChanged to {userId} failed: {err}`)
+	end
+end
+
+-- onboarding_step (P2.9b): after an advance wrote, one event per step it completed (`before` is
+-- Profile.onboardingStep read just before it), with the seconds since the account's first join at
+-- the advance's `now`. Only ever called after a write, which happens once per step (forward only),
+-- so each step logs once. Never yields, and never throws: everything runs inside pcall, because
+-- callers act on advanceOnboarding's result after the write (IncomeService.grantTutorialCritter
+-- spends its once-only claim on it), so an analytics error must never cut that short.
+local function trackOnboarding(userId: number, profile: PlayerProfile, before: number, now: number)
+	local ok, err = pcall(function()
+		local after = Profile.onboardingStep(profile)
+		for _, fields in Analytics.onboardingStepEvents(before, after, profile.createdAt, now) do
+			AnalyticsService.track(userId, "onboarding_step", fields)
+		end
+	end)
+	if not ok then
+		warn(`[DataService] onboarding_step for {userId} failed: {err}`)
+	end
+end
+
+-- Applies (and forgets) the player's deferred SaveSettings request, if any. Pure and no yield, so
+-- it is also the onProfileReleasing listener that lands it before the final save.
+local function applyDeferredSettings(userId: number, profile: PlayerProfile?)
+	local settings = deferredSettings[userId]
+	deferredSettings[userId] = nil
+	if settings ~= nil and profile ~= nil then
+		Profile.applySettings(profile, settings)
+	end
+end
+
+local function onGetSettings(player: Player): Net.Settings?
+	if not take(player, Net.Requests.GetSettings, Net.Limits.GetSettings) then
+		return nil
+	end
+	local profile = awaitProfile(player, Net.Requests.GetSettings)
+	return if profile then Profile.settingsOf(profile) else nil
+end
+
+local function onSaveSettings(player: Player, request: any): boolean
+	local userId = player.UserId
+	local within = take(player, Net.Requests.SaveSettings, Net.Limits.SaveSettings)
+	local settings = Profile.cleanSettings(request)
+	local profile = DataService.getProfile(userId)
+	if settings == nil or profile == nil then
+		return false
+	end
+	if within then
+		deferredSettings[userId] = nil -- this request is newer than any kept one
+		return Profile.applySettings(profile, settings)
+	end
+	-- Over the limit: keep only the latest, applied once the window reopens (or on leave).
+	deferredSettings[userId] = settings
+	if not settingsFlushes[userId] then
+		settingsFlushes[userId] = true
+		local state = requestWindows[player]
+		local delay = if state then RateLimit.reopensIn(state, Net.Requests.SaveSettings, os.clock()) else 0
+		task.delay(delay, function()
+			settingsFlushes[userId] = nil
+			applyDeferredSettings(userId, DataService.getProfile(userId))
+		end)
+	end
+	return true
+end
+
+local function onGetOnboarding(player: Player): Net.OnboardingStatus?
+	if not take(player, Net.Requests.GetOnboarding, Net.Limits.GetOnboarding) then
+		return nil
+	end
+	local profile = awaitProfile(player, Net.Requests.GetOnboarding)
+	return if profile then Profile.onboardingStatus(profile) else nil
+end
+
+local function onAckOnboarding(player: Player, stepId: any): boolean
+	if not take(player, Net.Requests.AckOnboarding, Net.Limits.AckOnboarding) then
+		return false
+	end
+	local userId = player.UserId
+	local profile = DataService.getProfile(userId)
+	if profile == nil then
+		return false
+	end
+	local now = os.time()
+	local before = Profile.onboardingStep(profile)
+	local outcome = Profile.acknowledgeOnboarding(profile, stepId, now)
+	if outcome == "Advanced" then
+		pushOnboarding(userId, profile)
+		trackOnboarding(userId, profile, before, now)
+	end
+	return outcome ~= "Refused"
+end
+
+--[[
+	For server services only (IncomeService, RaidService), never with anything a client sent: the
+	player did the real thing that onboarding step `stepId` (a "Server" step of
+	Profile.ONBOARDING_STEPS, such as "collect") asks for. Moves their onboarding forward to it at
+	the server's os.time() (Profile.advanceOnboardingTo: forward only, may jump over earlier steps,
+	never once onboarding is over, which every save from before onboarding is), then pushes
+	OnboardingChanged and logs onboarding_step once for each step it completed (P2.9b). Call it
+	after the event succeeded; calling it again, or for a step already passed, changes and logs
+	nothing. It never yields or saves, and does nothing when the profile is not loaded in this
+	server. Returns whether it wrote.
+]]
+function DataService.advanceOnboarding(userId: number, stepId: string): boolean
+	local profile = DataService.getProfile(userId)
+	if profile == nil then
+		return false
+	end
+	local now = os.time()
+	local before = Profile.onboardingStep(profile)
+	if not Profile.advanceOnboardingTo(profile, stepId, now) then
+		return false
+	end
+	pushOnboarding(userId, profile)
+	trackOnboarding(userId, profile, before, now)
+	return true
+end
+
+-- Wraps a handler so an error never reaches the client: it is logged and `failValue` returned.
+local function guarded(name: string, failValue: any, handler: (Player, ...any) -> any): (Player, ...any) -> any
+	return function(player: Player, ...: any): any
+		local ok, result = pcall(handler, player, ...)
+		if not ok then
+			warn(`[DataService] {name} failed for {player.UserId}: {result}`)
+			return failValue
+		end
+		return result
+	end
+end
+
+function installRequests()
+	local existing = ReplicatedStorage:FindFirstChild("Remotes")
+	local folder: Instance
+	if existing and existing:IsA("Folder") then
+		folder = existing
+	else
+		folder = Instance.new("Folder")
+		folder.Name = "Remotes"
+		folder.Parent = ReplicatedStorage
+	end
+	local function remote(className: string, name: string): Instance
+		local found = folder:FindFirstChild(name)
+		if found and found.ClassName == className then
+			return found
+		end
+		local created = Instance.new(className :: any)
+		created.Name = name
+		created.Parent = folder
+		return created
+	end
+	local handlers: { [string]: (Player, ...any) -> any } = {
+		[Net.Requests.GetSettings] = guarded(Net.Requests.GetSettings, nil, onGetSettings),
+		[Net.Requests.SaveSettings] = guarded(Net.Requests.SaveSettings, false, onSaveSettings),
+		[Net.Requests.GetOnboarding] = guarded(Net.Requests.GetOnboarding, nil, onGetOnboarding),
+		[Net.Requests.AckOnboarding] = guarded(Net.Requests.AckOnboarding, false, onAckOnboarding),
+	}
+	for name, handler in handlers do
+		(remote("RemoteFunction", name) :: RemoteFunction).OnServerInvoke = handler
+	end
+	onboardingChanged = remote("RemoteEvent", Net.Pushes.OnboardingChanged) :: RemoteEvent
+	DataService.onProfileReleasing(applyDeferredSettings)
 end
 
 -- One save request. "saved": a save landed whose written data passes `confirm`. "lost": the
@@ -849,15 +1144,24 @@ function DataService.testSessionIds(): { number }
 	return ids
 end
 
+-- The Glow-factor helper's accrue, IncomeService.accrue (P2.8): server code accrues only through
+-- it (source guard: PurchaseSource.spec), so a profile loaded here pays its player's own factor.
+-- DataService cannot require IncomeService (IncomeService requires DataService), so
+-- EscrowService.start hands it over. Only the DataTestHook seed uses it, and refuses until set.
+function DataService.setGlowAccrue(accrue: (profile: PlayerProfile, now: number) -> number)
+	glowAccrue = accrue
+end
+
 --[[
 	Studio test-session hook (P1.10d). Installed by start() only in Studio, and every command
 	refuses unless ServerStorage.StudioTestSessions == true and the id is a test id. From the
 	server command bar (or an execute_luau call) during Play:
 	  local hook = game:GetService("ServerStorage"):WaitForChild("DataTestHook")
 	  hook:Invoke("load", -1000001)          loadTestSession: a DataStore session held here
-	  hook:Invoke("seed", -1000002, 3, 500)  a held test session gets 3 Common critters on free
-	                                         pads (default 3; at most the free pads) and 500 more
-	                                         stored Glow (default 0), then a confirmed save
+	  hook:Invoke("seed", -1000002, 3, 500)  a held test session is accrued (Glow-factor helper),
+	                                         then gets 3 Common critters on free pads (default 3;
+	                                         at most the free pads) and 500 more stored Glow
+	                                         (default 0), then a confirmed save
 	  hook:Invoke("show", -1000002)          its Glow, critters and appliedTransfers: live when
 	                                         held here, else the saved copy (peekOffline)
 	  hook:Invoke("release", -1000002)       releaseTestSession: a leave, final save waited for
@@ -866,6 +1170,11 @@ local function seedTestSession(userId: number, count: any, glow: any): string
 	local session = testSessions[userId]
 	if session == nil or not session:IsActive() then
 		return `{userId} is not a test session held here; load it first`
+	end
+	-- Fail closed: without the Glow-factor helper the seed changes nothing (P2.8b).
+	local accrue = glowAccrue
+	if accrue == nil then
+		return "refused: no Glow-factor accrue registered (EscrowService.start has not run)"
 	end
 	local wanted = TEST_SEED_DEFAULT
 	if type(count) == "number" and count == count then
@@ -877,7 +1186,9 @@ local function seedTestSession(userId: number, count: any, glow: any): string
 	end
 	local profile: PlayerProfile = session.Data
 	local now = os.time()
-	Economy.accrue(profile, now) -- Money model: accrue before placements or `stored` change
+	-- Money model: accrue before placements or `stored` change, at the session's own factor (the
+	-- helper treats a test session held here like a player loaded here).
+	accrue(profile, now)
 	local used: { [number]: true } = {}
 	for _, critter in profile.critters do
 		if critter.placement == "Pad" and critter.padIndex then
