@@ -1,6 +1,6 @@
 ---
 name: producer
-description: Runs the build: reads the board, delegates one task at a time to the right agent, records decisions, and reports to the owner. Use as the main session with `claude --agent producer`.
+description: "Runs the build: reads the board, delegates one task at a time to the right agent, records decisions, and reports to the owner. Use as the main session with `claude --agent producer`."
 model: opus
 effort: high
 maxTurns: 80

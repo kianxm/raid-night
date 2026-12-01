@@ -1,6 +1,6 @@
 ---
 name: architect
-description: Turns the approved design into a technical plan: folders, data schema, remotes with their validation, and the exploit surface. Use after the design doc is approved and before any code.
+description: "Turns the approved design into a technical plan: folders, data schema, remotes with their validation, and the exploit surface. Use after the design doc is approved and before any code."
 model: opus
 effort: high
 maxTurns: 30
