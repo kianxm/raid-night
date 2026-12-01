@@ -47,6 +47,9 @@ local Config = {
 	Protection = {
 		newPlayerSeconds = 48 * HOUR,
 		minDenLevel = 5, -- dens below this level cannot be raided async
+		-- Appendix C step 6 (D-063): no live steal from a player whose first join (profile
+		-- createdAt) is younger than this. Async raids are already blocked for newPlayerSeconds.
+		newPlayerLiveShieldSeconds = 30 * 60,
 	},
 
 	Limits = {
@@ -108,6 +111,45 @@ local Config = {
 		lanternNightSeconds = 15 * 60, -- how long one Lantern Night lasts
 	},
 
+	--[[
+		The Robux catalog (P2.8; decisions D-028, D-029, D-030, D-061). Nothing here is random and
+		nothing grants Glow for Robux. Ids are placeholders: 0 = not created yet, and an item with
+		id 0 is never offered, granted or checked. Prices are in Robux, ranges until the Phase 3
+		price tests. Per item:
+		  robuxLinked      it raises or protects Glow (D-061): its effect never applies to a player
+		                   whose PolicyService info restricts paid random items, or whose policy is
+		                   unknown (fail closed). For VIP only the Glow bonus is linked.
+		  offerRestricted  offered to such a player at all (false = hidden, receipt never granted).
+		Reversing a D-061 default is one value: an item's robuxLinked or offerRestricted, or
+		vipBoostsOffline.
+	]]
+	Purchases = {
+		-- D-061 (2): VIP's Glow bonus counts online only; offline income accrues unboosted.
+		vipBoostsOffline = false,
+		autoCollectSeconds = 30, -- auto-collect pass: banks stored Glow this often while online
+		-- The weekly event the event pass is sold for. "" = no event running: not offered.
+		currentEventId = "",
+		-- Game passes: ownership is a MarketplaceService check, never saved.
+		passes = {
+			-- D-065: not offered to restricted players (its non-Glow perks are not defined).
+			vip = { id = 0, price = 399, robuxLinked = true, offerRestricted = false },
+			vaultSlot = { id = 0, price = 199, robuxLinked = true, offerRestricted = false },
+			autoCollect = { id = 0, price = 149, robuxLinked = true, offerRestricted = false },
+			raidScout = { id = 0, price = 249, robuxLinked = true, offerRestricted = false },
+			denTheme = { id = 0, price = 149, robuxLinked = false, offerRestricted = true },
+			gearSkin = { id = 0, price = 99, robuxLinked = false, offerRestricted = true },
+			escapeEmote = { id = 0, price = 49, robuxLinked = false, offerRestricted = true },
+		},
+		-- Developer products, granted through ProcessReceipt with a receipt on the profile. `kind`
+		-- picks the grant: "shield", "lanternNight", "eventPass" or "accessory" (with
+		-- `accessoryId`, a permanent save key). Timer skips are not built (nothing to skip yet).
+		products = {
+			shield = { kind = "shield", id = 0, price = 49, robuxLinked = true, offerRestricted = false },
+			lanternNight = { kind = "lanternNight", id = 0, price = 149, robuxLinked = true, offerRestricted = false },
+			eventPass = { kind = "eventPass", id = 0, price = 399, robuxLinked = true, offerRestricted = false },
+		},
+	},
+
 	Mutations = {
 		None = 1,
 		Shiny = 1.5,
@@ -134,8 +176,18 @@ local Config = {
 		eggPriceGrowth = 1.32, -- egg price scales with den level
 		rebirthMinTier = "Legendary", -- must own at least one critter of this tier or higher
 		-- Highest tier a bought egg can hatch. Tiers up to it keep their EggOdds ratios,
-		-- renormalized (Economy.rollTierUpTo). Phase 2 raises it to "Mythic" (decision D-003).
-		eggMaxTier = "Uncommon",
+		-- renormalized (Economy.rollTierUpTo). Phase 0-1 used "Uncommon"; Phase 2 raised it to
+		-- "Mythic" (decision D-003, P2.4), so eggs now hatch at the published EggOdds weights.
+		eggMaxTier = "Mythic",
+	},
+
+	-- Appendix C onboarding (decision D-070, P2.6f, issue #146).
+	Onboarding = {
+		-- While a player's next onboarding step is "buyEgg", their paid egg costs this many Glow
+		-- instead of Economy.eggPrice (Economy.paidEggPrice). Buying it completes that step, and
+		-- steps only move forward, so it is one egg per player, ever. Same odds as any paid egg.
+		-- 50 puts the second egg at about 1:05 for a 1 Glow/s starter critter (tools/sim/onboarding).
+		buyEggPrice = 50,
 	},
 
 	Matchmaking = {
@@ -147,6 +199,81 @@ local Config = {
 		maxRevengeTargets = 5, -- revenge rows shown above the candidates, soonest-expiring first
 		maxBlockedUserIds = 200, -- longest block list a client may report (longer is refused)
 		presenceRefreshSeconds = 60, -- how often a server rewrites userId -> server presence
+	},
+
+	-- Raider gear (P2.10, decision D-059). Bought (level 1) and upgraded with Glow; levels live on
+	-- the profile (PlayerProfile.gear, Profile.gearLevel). An item key with a `<key>PerLevel`
+	-- partner is worth key + perLevel x (level - 1) (GearRules.value), levels clamped to 1..maxLevel.
+	-- Every effect runs on the server (Raid/Gear.luau); the rules are pure, in GearRules. Prices
+	-- and effect sizes are launch guesses: economy tunes prices, raid tunes effects.
+	Gear = {
+		-- Kill switch for all gear (D-068). false: every UseGear is refused (SwitchedOff); effects
+		-- already running finish, and nothing else changes.
+		enabled = true,
+		maxLevel = 5,
+		upgradeCostGrowth = 1.8, -- reaching level L costs price x upgradeCostGrowth^(L - 1)
+		-- After a speed coil ends, the carry speed checks still allow its speed this long: the
+		-- client keeps running fast until the lower WalkSpeed replicates.
+		coilGraceSeconds = 0.5,
+		items = {
+			grapple = {
+				price = 2500,
+				cooldownSeconds = 20,
+				cooldownSecondsPerLevel = -2,
+				asyncCharges = 1, -- uses per async raid (floored)
+				asyncChargesPerLevel = 0.25,
+				range = 24, -- horizontal studs from the root part to the landing
+				rangePerLevel = 3,
+				maxRise = 6, -- studs the landing may sit above the take-off: no roofs, no walls
+			},
+			smoke = {
+				price = 1500,
+				cooldownSeconds = 35,
+				cooldownSecondsPerLevel = -2,
+				asyncCharges = 1,
+				asyncChargesPerLevel = 0.25,
+				seconds = 5,
+				secondsPerLevel = 0.5,
+				radius = 8,
+				radiusPerLevel = 0.5,
+				tagRangeShare = 0.5, -- a live carrier inside smoke is tagged at this share of tagRange
+			},
+			decoy = {
+				price = 2000,
+				cooldownSeconds = 30,
+				cooldownSecondsPerLevel = -2,
+				asyncCharges = 1,
+				asyncChargesPerLevel = 0.25,
+				seconds = 5,
+				secondsPerLevel = 1,
+				speed = 12, -- studs per second it runs, straight ahead of the raider
+			},
+			speedCoil = {
+				price = 3000,
+				cooldownSeconds = 40,
+				cooldownSecondsPerLevel = -2,
+				asyncCharges = 1,
+				asyncChargesPerLevel = 0.25,
+				seconds = 4,
+				secondsPerLevel = 0.5,
+				speedBonus = 0.15, -- walk speed x (1 + bonus); a carrier never beats normal walking
+				speedBonusPerLevel = 0.04,
+			},
+			lockpick = { -- live raids only (GearRules.LIVE_ONLY)
+				-- Kill switch for the lockpick alone (D-068): picking a Lockdown narrows D-013, so it
+				-- ships switchable. false: UseGear("lockpick") is refused (SwitchedOff).
+				enabled = true,
+				price = 5000,
+				cooldownSeconds = 90,
+				cooldownSecondsPerLevel = -5,
+				asyncCharges = 0,
+				asyncChargesPerLevel = 0,
+				pickSeconds = 8, -- standing at a locked den's border; then entry is allowed
+				pickSecondsPerLevel = -1,
+				range = 6, -- studs from the den's border the picker must stand (outside it)
+				moveTolerance = 2, -- studs the picker may drift before the pick breaks
+			},
+		},
 	},
 
 	Snapshot = {

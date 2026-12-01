@@ -1,7 +1,8 @@
 # Style bible
 
-Every asset, human-made or generated, follows this page. Prompts are built from the blocks at
-the bottom by `tools/assets/build_prompts.luau`, so editing a block here means editing it there.
+Every asset follows this page, whatever its source. Where assets come from, and the licence
+rules, are in the vault's `Playbook/25 Assets and Art.md`; each asset is tracked in
+`assets/LEDGER.md`. The earlier image-generation pipeline was removed on 2026-11-30.
 
 ## The look in one line
 
@@ -42,6 +43,12 @@ Chunky, toy-like night critters glowing softly in a dark navy moonlit town.
 - **Tier reads from across the map:** glow intensity and particles scale with tier. Common:
   soft glow, no particles. Rare: brighter glow, a few motes. Legendary+: strong glow, trail
   or aura. Secret: unique effect nobody else has.
+- **The rarer, the more wow** (Kian, 2026-10-29). Commons and Uncommons stay simple. Rare adds
+  one signature flourish; Epic a more elaborate silhouette. Legendary is majestic, with a face
+  and head designed for its species (never a generic toy face), a strong glow, aura and motes.
+  Mythic is celestial and layered. Secret is otherworldly, unlike any animal, the most
+  spectacular critter in the game. Aura and motes share the glow color and do not count as a
+  second glowing feature. Legendary and above get a fuller signature design.
 - **Mutations are done in-engine**, not as new models: Shiny (sparkle overlay), Moonlit
   (pale blue rim light), Haunted (translucent + green wisps), Golden (gold material swap).
 - **Originality:** never resemble an existing character, mascot, brand or franchise.
@@ -70,44 +77,16 @@ for numbers and titles, one clean sans for body. Every screen readable at phone 
 - **Music:** lo-fi night loop for dens; tenser plucked-strings loop during raids.
 - **Critter idles:** tiny, cute, never annoying on loop. Keep them under 1 second.
 
-## Prompt blocks
+## Animation briefs
 
-These are copied into prompts by the builder script. Keep them in sync with
-`tools/assets/build_prompts.luau`.
+- **denIdle:** happy idle in the den, from the critter's `idle` field in `src/Shared/Data/Critters.luau`.
+- **carried:** sneaky walk while carried: tiptoes in the air and glances side to side, in on the
+  heist, never struggling.
+- **stolen:** a quick gotcha pose in the critter's personality, in on the joke, never sad or scared.
 
-**STYLE**
-> Stylized 3D game character for a cozy nighttime game. Chunky toy-like shapes, soft rounded
-> silhouette, oversized head about 40 percent of body height, big expressive eyes, short stubby
-> limbs. Matte toon-shaded body with one softly glowing feature. Clean simple shapes and
-> textures, no fine detail. Readable silhouette at small size.
+## World kit
 
-**AVOID**
-> Avoid photorealism, realistic fur strands, text, letters, logos, watermarks, existing cartoon
-> characters, franchise mascots, human faces, weapons, gore, scary or sexualized features, sad,
-> crying, injured or frightened expressions or poses.
-
-**EXPRESSION** (Common / Uncommon / Rare and above)
-> Expression: {personality}, kept simple and friendly so it reads as cute.
->
-> Expression: {personality}, with a touch of attitude that still reads as cute and friendly.
->
-> Expression: {personality}, with lots of character that still reads as cute and charming.
-
-**ANIMATIONS** (written to `brief.json`, not to image prompts)
-> denIdle: happy idle in the den: {idle}
->
-> carried: sneaky walk while carried: tiptoes in the air and glances side to side, in on the
-> heist, never struggling
->
-> stolen: gotcha pose when stolen: a quick {personality} gotcha, in on the joke, never sad or
-> scared
-
-**TURNAROUND VIEW** (one image per view: front, side, back)
-> {STYLE} Character: {name}, {look}. {EXPRESSION} {view} view, neutral standing pose, full
-> body, centered, orthographic camera, evenly lit, plain mid-grey background. Main glow color
-> {glow}; other colors {palette}. {AVOID}
-
-**ICON**
-> {STYLE} Inventory icon of {name}, {look}. {EXPRESSION} Three-quarter view, head and body
-> centered and filling the frame, soft rim light, glow color {glow}, plain background for
-> removal. {AVOID}
+The den base, pad, vault door, five traps, plaza and props are the piece ids in
+`src/Shared/WorldKit.luau`. Same look as the critters (matte, toon, night navy and slate), one
+glow accent per piece, and no glow stronger than a critter's so critters pop. A piece stays
+greybox until an approved asset id is filled in.

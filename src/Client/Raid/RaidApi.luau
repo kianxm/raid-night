@@ -15,6 +15,7 @@ local Shared = ReplicatedStorage:WaitForChild("Shared")
 local Net = require(Shared:WaitForChild("Net")) :: any
 local Config = require(Shared:WaitForChild("Config")) :: any
 local RaidMock = require(script.Parent:WaitForChild("RaidMock"))
+local Strings = require(script.Parent.Parent:WaitForChild("Hud"):WaitForChild("Strings"))
 
 local USE_MOCK = false
 local TARGETS_TTL = 8 -- GetRaidTargets is limited to 3 per 10 s; screens share one answer
@@ -56,16 +57,18 @@ function RaidApi.nameFor(userId: number): string
 		return cached
 	end
 	local ok, name = pcall(Players.GetNameFromUserIdAsync, Players, userId)
-	nameCache[userId] = if ok then name else "Raider"
+	nameCache[userId] = if ok then name else Strings.raiderFallback
 	return nameCache[userId]
 end
 
-function RaidApi.getTargets(): { any }
+-- Each real call counts as a Raid Portal open in analytics (P2.8m), so callers ask only when the
+-- portal opens or the player taps Refresh (`fresh` skips the short cache). Never poll.
+function RaidApi.getTargets(fresh: boolean?): { any }
 	if USE_MOCK then
 		return RaidMock.getTargets()
 	end
 	local cache = targetsCache
-	if cache and os.clock() - cache.at < TARGETS_TTL then
+	if cache and not fresh and os.clock() - cache.at < TARGETS_TTL then
 		return table.clone(cache.list)
 	end
 	local result = invoke(Net.Requests.GetRaidTargets)

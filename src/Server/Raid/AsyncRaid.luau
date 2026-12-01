@@ -13,7 +13,10 @@
 	       defender's raid lock, a pooled pocket, and the raider is moved in. When this server
 	       holds the defender's profile (Studio test dens) its loss count and shield are used.
 	Raid   10 times a second: timer (Config.Raid.durationSeconds), RaidRules.pocketStep, traps,
-	       guards. Walk speed = base x carrySpeedMultiplier(weight) x trap slow, set here.
+	       guards. Walk speed = base x carrySpeedMultiplier(weight) x trap slow, set here, with the
+	       raider's speed coil (Gear.speeds: the budget allows the coil until its grace ends).
+	Gear   (P2.10, Raid/Gear.luau) gearContext(player) tells Gear about the raid; guards step
+	       through GearRules.pocketGuardStep with the raider's smoke and decoy.
 	Grab   Net.Requests.GrabCritter (raidId, critterUid), or a pad's prompt: RaidRules.canGrabAsync
 	       against the raid's own snapshot copy and layout, server positions. One carry at a time.
 	       Too fast or too high while carrying, or a Trapdoor: the critter goes back to its pad.
@@ -32,6 +35,9 @@
 	       Tag, Escape and Timeout events (Shared/Replay recorder, P1.4b). At every end the replay
 	       goes to ReplayStore.save, which never yields or errors; every recorder call is pcall'd,
 	       so a replay failure can never change a raid or its result.
+	Report (P2.6r, Raid/RaidEvents.luau): RaidFlow TargetPicked for a well-formed StartRaid,
+	       raid_started (and revenge_started) once the raider is in the pocket, raid_ended at every
+	       end with escrow's answer. Never yields or throws.
 	Never writes a profile.
 ]]
 
@@ -50,12 +56,15 @@ local Net = require(Shared.Net)
 local RaidRules = require(Shared.RaidRules)
 local Replay = require(Shared.Replay)
 local Types = require(Shared.Types)
+local RaidEvents = require(script.Parent.RaidEvents)
 local Services = script.Parent.Parent.Services
 local DataService = require(Services.DataService) :: any
 local DenWorldService = require(Services.DenWorldService) :: any
 local MatchmakingService = require(Services.MatchmakingService) :: any
 local SnapshotService = require(Services.SnapshotService) :: any
 local Pocket = require(script.Parent.Pocket)
+local Gear = require(script.Parent.Gear)
+local GearRules = require(Shared.GearRules)
 local ReplayStore = require(script.Parent.ReplayStore)
 
 type DenSnapshot = Types.DenSnapshot
@@ -91,6 +100,7 @@ type Raid = {
 	layout: RaidRules.PocketLayout,
 	revengeRaidId: string?,
 	endsAt: number, -- workspace:GetServerTimeNow()
+	startedAt: number, -- workspace:GetServerTimeNow() at entry (raid_ended's duration)
 	pocket: PocketT,
 	carry: Carry?,
 	guards: { RaidRules.GuardState },
@@ -107,6 +117,7 @@ type Raid = {
 
 local TICK = 0.1
 local SETTLE_SECONDS = 1.5
+local STREAM_TIMEOUT = 2 -- seconds StartRaid waits for the pocket to stream in
 local LIMIT_WINDOW_SECONDS = 10
 
 local AsyncRaid = {}
@@ -142,21 +153,24 @@ local function humanoidOf(player: Player): Humanoid?
 	return if character then character:FindFirstChildOfClass("Humanoid") else nil
 end
 
--- Sets and returns the raider's walk speed: carry weight and any trap slow.
+-- Sets the raider's walk speed (carry weight, speed coil, any trap slow) and returns the speed the
+-- movement budget allows: the coil's until its grace ends (P2.10).
 local function applyWalkSpeed(raid: Raid): number
 	local carry = raid.carry
 	local speed = StarterPlayer.CharacterWalkSpeed
 	if carry then
 		speed = RaidRules.carryWalkSpeed(speed, carry.weight)
 	end
+	local set, allowed = Gear.speeds(raid.player, speed, carry ~= nil)
 	if workspace:GetServerTimeNow() < raid.slowUntil then
-		speed *= raid.slow
+		set *= raid.slow
+		allowed *= raid.slow
 	end
 	local humanoid = humanoidOf(raid.player)
 	if humanoid then
-		humanoid.WalkSpeed = speed
+		humanoid.WalkSpeed = set
 	end
-	return speed
+	return allowed
 end
 
 -- Replay (P1.4b): recording may never affect the raid, so every call is guarded.
@@ -291,6 +305,7 @@ local function endRaid(raid: Raid, reason: string)
 			end
 		end
 		pcall(MatchmakingService.releaseLock, raid.defenderUserId, raid.raidId)
+		RaidEvents.asyncEnded(player, outcome, workspace:GetServerTimeNow() - raid.startedAt)
 		debugLog(`raid {raid.raidId} on {raid.defenderUserId} ended: {reason}`)
 		if player.Parent then
 			local payload: Net.RaidEnd = {
@@ -400,9 +415,18 @@ local function stepRaid(raid: Raid)
 		end
 	end
 	local alerted = now < raid.alertUntil
+	-- Gear (P2.10): smoke hides the raider from guards, a decoy draws them off.
+	local hidden = Gear.pocketHidden(player, raid.raidId, x, z)
+	local decoy = Gear.pocketDecoy(player, raid.raidId)
+	local here = { x = x, z = z }
 	for i, guard in raid.guards do
-		local tagged = RaidRules.guardStep(guard, raid.layout.guardRoutes[i], x, z, dt, alerted)
+		local tagged, reached =
+			GearRules.pocketGuardStep(guard, raid.layout.guardRoutes[i], here, hidden, decoy, dt, alerted)
 		Pocket.moveGuard(raid.pocket, i, guard.x, guard.z)
+		if reached then
+			Gear.popDecoy(player)
+			decoy = nil
+		end
 		if tagged then
 			return endRaid(raid, "Tagged")
 		end
@@ -458,6 +482,12 @@ local function enterPocket(
 			Pocket.moveGuard(pocket, i, guards[i].x, guards[i].z)
 		end
 		local spawn = Pocket.world(pocket, layout.spawn.x, layout.spawn.z, 3)
+		Pocket.setViewer(pocket, player) -- streams to this raider only
+		if workspace.StreamingEnabled then
+			-- Have the pocket on the raider's client before they land in it (bounded yield; a
+			-- raider who leaves meanwhile is ended as Left on the first tick).
+			pcall(player.RequestStreamAroundAsync, player, spawn, STREAM_TIMEOUT)
+		end
 		character:PivotTo(CFrame.lookAt(spawn, spawn - Vector3.zAxis))
 		local startedAt = workspace:GetServerTimeNow()
 		local origin = pocket.origin
@@ -470,6 +500,7 @@ local function enterPocket(
 			layout = layout,
 			revengeRaidId = revengeRaidId,
 			endsAt = startedAt + Config.Raid.durationSeconds,
+			startedAt = startedAt,
 			replay = if recOk then rec else nil,
 			pocket = pocket,
 			carry = nil,
@@ -560,6 +591,7 @@ local function startRaid(player: Player, targetUserId: number, revengeRaidId: st
 		return nil, if entered then refusal else "Error"
 	end
 	debugLog(`{player.Name} started raid {raidId} on {targetUserId}{if isRevenge then " (revenge)" else ""}`)
+	RaidEvents.asyncStarted(player, snapshot.power, revengeRaidId)
 	return result, nil
 end
 
@@ -576,6 +608,7 @@ local function onStartRaid(player: Player, targetUserId: any, revengeRaidId: any
 	if not (idOk and revengeOk) then
 		return nil
 	end
+	RaidEvents.targetPicked(player) -- RaidFlow (P2.9): the portal pick reached the server
 	starting[player] = true
 	local ok, result, reason = pcall(startRaid, player, targetUserId, revengeRaidId)
 	starting[player] = nil
@@ -603,6 +636,11 @@ local function onGetRaidLog(player: Player): { Types.RaidLogEntry }
 		pcall(mark, player.UserId, os.time())
 	end
 	return list
+end
+
+-- Whether the player is in an async raid or starting one (the tutorial den waits for it to end).
+function AsyncRaid.isRaiding(player: Player): boolean
+	return raids[player] ~= nil or starting[player] == true
 end
 
 -- Studio only: start a raid without the UI. Same path as StartRaid minus the rate limit.
@@ -638,6 +676,20 @@ local function testHook(command: string, targetUserId: any, revengeRaidId: any):
 		return if lastReplay == "" then "no replay saved yet" else lastReplay
 	end
 	return `unknown command {command}`
+end
+
+-- What Raid/Gear.luau needs to know about a player's pocket raid (P2.10); nil = not in one.
+function AsyncRaid.gearContext(player: Player): Gear.AsyncContext?
+	local raid = raids[player]
+	if raid == nil or raid.ended then
+		return nil
+	end
+	return {
+		raidId = raid.raidId,
+		pocket = raid.pocket,
+		carrying = raid.carry ~= nil,
+		trapped = workspace:GetServerTimeNow() < raid.slowUntil and raid.slow < 1,
+	}
 end
 
 function AsyncRaid.start(injected: Api)

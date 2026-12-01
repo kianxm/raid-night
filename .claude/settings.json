@@ -1,0 +1,18 @@
+{
+  "permissions": {
+    "deny": [
+      "Read(./.env)",
+      "Read(./secrets/**)",
+      "Bash(rbxcloud *)",
+      "Bash(curl *)",
+      "Bash(git push *)",
+      "Bash(gh pr merge *)"
+    ],
+    "ask": [
+      "Bash(rm *)",
+      "mcp__Roblox_Studio__insert_asset",
+      "mcp__Roblox_Studio__upload_image"
+    ]
+  },
+  "enabledMcpjsonServers": ["Roblox_Studio"]
+}

@@ -1,8 +1,7 @@
 --!strict
 --[[
-	Critters: the 40 launch species. Single source of truth for the game AND the asset pipeline
-	(tools/assets/build_prompts.luau reads `look`, `idle`, `personality` and `palette`
-	from here).
+	Critters: the 40 launch species. Single source of truth for the game. `look`, `idle`,
+	`personality` and `palette` are the art brief for each critter.
 
 	Rules:
 	  - `id` is permanent once shipped. Never rename or reuse an id.
@@ -86,8 +85,8 @@ local critters: { CritterSpecies } = {
 		tier = "Common",
 		glowPerSecond = 2,
 		weight = "Light",
-		look = "chubby purple bat hanging upside down in a floppy nightcap",
-		idle = "snores and slowly drifts sideways while hanging",
+		look = "chubby purple bat in a floppy nightcap, dozing while it hovers in mid-air",
+		idle = "snores and slowly drifts sideways mid-air",
 		personality = "sleepy",
 		palette = { "#D9A8FF", "#5A3E85", "#1A1530" },
 		eventOnly = false,

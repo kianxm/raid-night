@@ -57,7 +57,8 @@ Studio-only memory and test profiles (decision D-019, details in `DataService.lu
   for the final save; ProfileStore's BindToClose releases it on stop. Its saves are real: delete
   the `Player_<testId>` (and their `Escrow_`/`Open_`) keys in the Data Stores manager after a
   soak. `ServerStorage.DataTestHook` (Studio only, same switch and id checks) wraps it:
-  `"load"`, `"seed"` (Common critters on free pads plus stored Glow, then a confirmed save),
+  `"load"`, `"seed"` (an accrue through the Glow-factor helper, then Common critters on free pads
+  plus stored Glow, then a confirmed save; refused while no helper is registered, P2.8b),
   `"show"` and `"release"`. Soak and test raids use test ids against test ids only; never a
   test id against a real account in DataStore mode (it would really move that player's critter).
 - **Escrow playtest switches** (P1.1, ServerStorage attributes, read only when
@@ -103,6 +104,229 @@ ProfileStore does, so a live write names exactly its parties.
   non-nil answer, and reads or writes nothing before that, so the shared mode holds whatever
   order services start in.
 
+### Phase 2 profile fields (C6, decision D-059)
+
+All optional on `PlayerProfile`: a missing field means its default, so saves from before Phase 2
+load unchanged, with no migration and no `SCHEMA_VERSION` bump (`Profile.spec` checks an old
+save). Read and write them only through the `Profile` helpers named below: readers turn a corrupt
+saved value into the default, writers refuse bad input (writing nothing) and return whether they
+wrote, and `now` is always the server's `os.time()`. Nothing yields. A service changes them on a
+profile loaded in its own server (`DataService.getProfile`), never on another server's player.
+
+| Field | Type | Missing means | Helpers | Task |
+| --- | --- | --- | --- | --- |
+| `settings` | `PlayerSettings?` (`musicVolume`, `sfxVolume`: 0-1 in 0.01 steps; `reducedMotion`) | `Profile.SETTINGS_DEFAULTS`: 0.6, 0.8, false (the client's defaults) | `settingsOf`, `cleanSettings(request)`, `applySettings(profile, request)` | P2.5 |
+| `onboarding` | `OnboardingState?` (`step`: steps of `ONBOARDING_STEPS` done, 0-6; `completedAt?`) | complete (an old save) | `ONBOARDING_STEPS`, `onboardingStepIndex`, `isOnboardingComplete`, `onboardingStep`, `onboardingStatus`, `advanceOnboardingTo` (server events), `acknowledgeOnboarding` (client acks), `completeOnboarding`; low-level `advanceOnboarding` | P2.6 |
+| `successfulRaids` | `number?` | 0 | `successfulRaids`, `countSuccessfulRaid`; once per raidId: `newCountedRaids`, `countSuccessfulRaidOnce`, `COUNTED_RAIDS_MAX` (32), below | P2.7, P2.9, C6c |
+| `gear` | `{ [GearId]: number }?` | level 0 (not owned) | `GEAR_IDS`, `isGearId`, `gearLevel`, `setGearLevel` | P2.10 |
+| `receipts` | `{ [string]: PurchaseReceipt }?` (`productId`, `at`) | none granted | `hasReceipt`, `recordReceipt`, `MAX_RECEIPTS` (100) | P2.8 |
+| `eventPasses` | `{ [string]: number }?` (event id -> granted at) | none owned | `hasEventPass`, `grantEventPass` | P2.8 |
+| `accessories` | `{ [string]: number }?` (accessory id -> count) | none owned | `accessoryCount`, `grantAccessory` | P2.8 |
+
+- **Onboarding.** `Profile.new` (the ProfileStore template) is the only place that sets a Phase 2
+  field: `onboarding = { step = 0 }`, so a new save starts it. `step` counts the steps of
+  `Profile.ONBOARDING_STEPS` done, in order (C6b, below); `ONBOARDING_LAST_STEP` (6) is all of
+  them. Steps only move forward, reaching the last sets `completedAt`, and `completeOnboarding` is
+  a skip that keeps the step reached. DataService must never reconcile the template into an
+  existing save (ProfileStore's `Reconcile`; a source test checks): that would send every existing
+  player through onboarding.
+- **Settings.** `cleanSettings` takes the client's table as untrusted: all three settings must be
+  there with the right types and finite volumes (clamped to 0..1, rounded to 0.01), or the whole
+  request is refused; any other key is ignored and never read. `applySettings` saves the cleaned
+  three, replacing what was saved. A key never set reads as its default.
+- **Successful raids.** The lifetime count of raids and live steals the player escaped from,
+  counted once per raid by the raider's own server (`countSuccessfulRaid` returns the new count;
+  1 is the first, the notification opt-in trigger). Old saves start at 0. Raid counts it
+  (`Raid/RaidEvents.succeeded`, P2.6r) after a live escape that moved the critter and after an
+  async escape whose loot is credited (not while `pending`), through
+  `DataService.countSuccessfulRaid(userId, raidId) -> number?` (data's API, idempotent per raidId;
+  until it exists the count is skipped), after the raider's `RaidEnded` push, then calls `NotificationService.onSuccessfulRaid(player, count)`. The tutorial den
+  steal is never counted: the opt-in prompt follows the first real raid (Appendix C step 7).
+- **Receipts.** The ProcessReceipt idempotency rule: grant only when `recordReceipt(profile,
+  PurchaseId, productId, now)` returns true, in the same step with no yield between, then confirm
+  the save (`DataService.saveNow`) before returning `PurchaseGranted`. false on an existing
+  PurchaseId is a redelivery: grant nothing, confirm the save, return `PurchaseGranted`. Roblox
+  redelivers an ungranted receipt later or when the player rejoins, with no documented time limit,
+  so the ledger keeps the newest 100 by count, never by age, and never drops the receipt it just
+  recorded.
+- **Reused, not added.** First join: `createdAt` (stamped by `Profile.prepare` at the first load;
+  days since join for `rebirth`). Purchased shield: `shieldUntil` (`RaidRules.applyPurchasedShield`).
+  Rebirth vault slots: `vaultSlots`; the vault slot game pass needs no field (ownership is a
+  MarketplaceService check). Raid log visits: `raidLogSeenAt`. Appendix C's 30-minute new-player shield is
+  derived from `createdAt` and needs no field (async raids are already blocked for 48 hours by
+  new-player protection); see Raid onboarding.
+- **Not on the profile.** Notification state (daily send slot, pending Glow loss, opt-in prompt
+  time) lives in NotificationService's own `NotificationState_v1` DataStore (D-062): the daily cap
+  is written by the raider's server for an offline defender, and a profile field would need a
+  second cross-server write to the defender's key. The older `notificationPromptedAt` field stays
+  in the shape (no removal without a migration), but nothing writes it.
+
+### Counting a successful raid (C6c)
+
+`DataService.countSuccessfulRaid(userId: number, raidId: string) -> number?`, for RaidService
+only, at an escape whose loot moved (a live escape whose `transferLive` returned `Committed`, an
+async escape credited to the raider), never the tutorial steal. `raidId` is the escrow raidId.
+
+- **Once per raidId.** It counts the raid on the raider's profile loaded in that server
+  (`Profile.countSuccessfulRaidOnce`) and returns the new lifetime count (1 = the first), which
+  goes to `NotificationService.onSuccessfulRaid`. A raidId already counted (a retried escape)
+  counts nothing and returns nil, so the caller never acts on the count twice.
+- **nil = nothing counted:** the profile is not loaded in that server, the raidId is not a string
+  of 1 to `Config.Escrow.maxRaidIdLength` characters (a call without one included), or it was
+  already counted. Never yields or forces a save; the count rides the next autosave or the final
+  save.
+- **Server memory, not the save.** The counted ids live in DataService's memory
+  (`Profile.newCountedRaids`), weakly keyed by the loaded profile table, so a profile's list goes
+  with its session and a profile loaded again starts an empty one. Each list keeps the newest
+  `Profile.COUNTED_RAIDS_MAX` (32) raidIds. No profile shape change, no migration.
+- The un-keyed `Profile.countSuccessfulRaid(profile)` is the low-level increment only; services
+  never call it.
+
+### Settings and onboarding remotes (C6b, decisions D-059, D-063)
+
+DataService owns the handlers. Additive only: no profile shape change, no migration. Every request
+counts against its `Net.Limits` entry per player (`Shared/RateLimit.luau`: fixed 10 s windows on
+the server's `os.clock()`; a bad clock or limit fails closed). Every time saved is the server's
+`os.time()`. Nothing here forces a save: changes ride the next autosave or the final save on
+leave. Handlers never let an error reach the client.
+
+| Remote | Shape | Limit / 10 s | Rules |
+| --- | --- | --- | --- |
+| `Net.Requests.GetSettings` | `() -> Net.Settings?` | 3 | `Profile.settingsOf`, defaults filled in. Waits up to 20 s (polling every 0.5 s, one wait per player) for a joining player's profile; nil if it did not load, the player left, or refused |
+| `Net.Requests.SaveSettings` | `(Net.Settings) -> boolean` | 3 | `Profile.cleanSettings`: a table with all three fields, finite volumes clamped to 0..1 and rounded to 0.01, a boolean `reducedMotion`; extra keys ignored; NaN, inf, wrong types or a missing field refuse it whole (false, nothing saved). true = saved. Over the limit, the latest valid request is kept (one per player) and applied when the window reopens, or right before the final save if the player leaves first, so the last change is never dropped (at most limit + 1 applies per window) |
+| `Net.Requests.GetOnboarding` | `() -> Net.OnboardingStatus?` | 3 | `Profile.onboardingStatus`. Same bounded wait as GetSettings |
+| `Net.Requests.AckOnboarding` | `(stepId) -> boolean` | 3 | `Profile.acknowledgeOnboarding`: only a `"Client"` step, and only the next one. true = recorded now, or already behind the player (or onboarding is over); false = refused |
+| `Net.Pushes.OnboardingChanged` | `(Net.OnboardingStatus)` | | Sent to the player after every step they complete, by a server event or an ack |
+
+`Net.Settings` is `{ musicVolume, sfxVolume, reducedMotion }`, every field present.
+`Net.OnboardingStatus` is `{ step, nextStepId?, complete }`: `step` as saved (all 6 for a save from
+before onboarding), `nextStepId` the step to guide next (nil once complete), `complete` true once
+finished or skipped, and for every save from before onboarding (show no onboarding).
+
+Onboarding steps, `Profile.ONBOARDING_STEPS` (pure, frozen). `OnboardingState.step` saves how many
+are done, so the list is persisted meaning: once shipped, never reorder or remove a step or change
+an id; a new step goes at the end.
+
+| # | id | Appendix C | Decided by | Done when |
+| --- | --- | --- | --- | --- |
+| 1 | `hatch` | 1 | Server | The free first egg hatched |
+| 2 | `place` | 2 | Server | The player put a critter on a pad |
+| 3 | `collect` | 2 | Server | The player banked den Glow |
+| 4 | `buyEgg` | 3 | Server | The player bought an egg with Glow |
+| 5 | `stealHome` | 4-5 | Server | A stolen critter reached the player's profile (the guided steal's escape) |
+| 6 | `raidLogTip` | 5 | Client | The player dismissed the one-line raid log explanation |
+
+Appendix C line 6 (the 30-minute shield) needs no saved state (from `createdAt`; raid's P2.6r, see
+Raid onboarding) and
+line 7 (notification opt-in) is not onboarding.
+
+- **Server events.** Services call `DataService.advanceOnboarding(userId, stepId)` after the real
+  event succeeded, with a `"Server"` step id they choose, never anything a client sent. It runs
+  `Profile.advanceOnboardingTo` at `os.time()`: forward only, it may jump over earlier steps (the
+  player is past them), and it never restarts a finished or skipped onboarding (every save from
+  before onboarding counts as finished). A repeat or a passed step changes nothing. It never
+  yields or saves, pushes `OnboardingChanged` when it wrote, does nothing for a profile not loaded
+  in that server, and returns whether it wrote.
+- **Client acknowledgements.** Only `"Client"` steps, only the next one, through `AckOnboarding`.
+  The client can never skip ahead or complete a server step.
+- **Onboarding egg price** (D-070, P2.6f). See Eggs: while `nextStepId` is `buyEgg`, a paid egg
+  costs `Config.Onboarding.buyEggPrice`, and buying it completes `buyEgg`, so once per player.
+
+## Analytics (P2.9, D-059)
+
+Schema: `src/Shared/Analytics.luau` (pure, tested in `Analytics.spec`). Sender:
+`src/Server/Services/AnalyticsService.luau`, the only code that calls Roblox's AnalyticsService
+(a source guard checks). Nothing new is persisted; no Types, Net or Config change.
+
+- **Calls** (server only, never yield or throw, return whether logged):
+  `AnalyticsService.track(playerOrUserId, event, fields)`,
+  `AnalyticsService.step(playerOrUserId, "RaidFlow", "TargetPicked")` (the one funnel step with no
+  event), `AnalyticsService.economy(playerOrUserId, flowId, amount, endingBalance)`, and
+  `AnalyticsService.trackNotification(event, fields)` for NotificationService's `track`. A userId
+  must be a player in this server: Roblox logs every event on a Player.
+- **Fields are closed.** `Analytics.validate` refuses an unknown event or field, a missing field, a
+  wrong type, a string outside its enum, an `id` that is not a short server identifier
+  (`^%a[%w_]*$`, at most 32), and NaN, infinite, negative, out-of-range or non-whole numbers. No
+  field carries a user id, a name, a raidId or player-typed text; the Player is the only identity.
+- **Shape on the wire.** One number (`value`) and at most three custom fields
+  (`CustomField01..03`), rendered `"<Label> - <value>"`; numbers shown in a field are bucketed so no
+  event passes Roblox's 8,000 combinations (the spec checks every event).
+- **Funnels.** Onboarding (Roblox one-time onboarding funnel, accounts under 7 days from
+  `createdAt`): Join, FirstHatch, FirstCollect, FirstSteal, FirstRaid. RaidFlow (recurring, one
+  funnel session per portal trip): Portal, TargetPicked, RaidStarted, Escaped. Steps come from
+  events (`Analytics.funnelSteps`), so callers fire only the event. `onboarding_step` completes a
+  funnel step by onboarding step id (`Analytics.ONBOARDING_FUNNEL`): `hatch` FirstHatch, `collect`
+  FirstCollect, `stealHome` FirstSteal; FirstRaid comes only from an Async `raid_started`.
+- **Onboarding steps are Profile's.** `onboarding_step`'s range (1 to `ONBOARDING_LAST_STEP`), its
+  step labels (`"<n> <id>"`, e.g. `Step - 3 collect`) and the funnel mapping are derived from
+  `Profile.ONBOARDING_STEPS`, so a new onboarding step needs no Analytics edit (`Analytics.spec`
+  fails if a mapped id is not a step).
+- **Economy.** Currencies `Glow` (banked) and `DenGlow` (stored). Flow ids in `Analytics.ECONOMY`;
+  amount > 0, endingBalance >= 0 (the balance of that currency after the change). Raids balance:
+  every debit that took Glow, Live or Async, logs a `DenRaided` sink on the defender when they are
+  in the server that saved it, and the credit a `RaidLoot` source on the raider when they are
+  (EscrowService, after the record save, fire-and-forget).
+- **Budget.** Per player a burst of 20, then 15 a minute (`Analytics.take`), under Roblox's
+  120 + 20 x CCU per minute; `session_end` and `purchase` skip it.
+- **Studio.** Roblox records nothing from Studio. Set the ServerStorage boolean attribute
+  `StudioAnalyticsLog` to `true` to make the server call the API and print every accepted call
+  (`[Analytics] ...`); without it Studio sends and prints nothing. Refusals always warn.
+
+| Event | Fields (value first) | Fired by |
+| --- | --- | --- |
+| `onboarding_step` | secondsSinceJoin (from `createdAt`); step 1-6 (`Profile.ONBOARDING_STEPS`) | DataService, once per step completed by an advance (a server event or an ack; a jump logs each step passed) |
+| `egg_bought` | price; tier, denLevel | economy |
+| `critter_placed` | (count); tier, placement | economy |
+| `glow_collected` | amount; storageFill (stored / cap before the collect) | economy |
+| `raid_portal_opened` | targetsOffered; revengeAvailable | matchmaking (GetRaidTargets) |
+| `raid_started` | targetPower; mode `Async`/`Live`, revenge | raid |
+| `raid_ended` | glow; escaped, tierTaken (tier or `None`), durationSeconds, mode | raid |
+| `raided_offline` | glowLost; tierLost, revenge, attributedTo | EscrowService, Async debit saved |
+| `raid_log_opened` | entriesSinceLastVisit | DataService.markRaidLogSeen |
+| `revenge_started` | hoursSinceRaided; fromNotification, mode | raid |
+| `notification_sent` | (count); category, result `Sent`/`Throttled` | notifications |
+| `notification_join` | (count); category | notifications |
+| `optin_prompted` / `optin_result` | (count); trigger / accepted | notifications |
+| `purchase` | price (Robux); product (server key) | economy (PurchaseService) |
+| `rebirth` | count; daysSinceJoin (from `createdAt`) | economy |
+| `session_end` | sessionSeconds; raids (started), steals (escapes with a critter) | DataService / AnalyticsService on leave |
+
+Raid's moments (P2.6r, `Raid/RaidEvents.luau`): `raid_started` when a live carry starts (the grab
+hold completed; `targetPower` = `Matchmaking.denPower` of the owner's den) or when an async raider
+lands in the pocket (the snapshot's power), with `revenge_started` at the same moment for a
+revenge (`hoursSinceRaided` from the revenge token, `fromNotification` = the join's launch raidId
+is that token); `raid_ended` at every live drop or escape (`escaped` only when the critter moved)
+and every async end (`escaped` when credited or `pending`; tier and Glow are escrow's answer).
+`RaidFlow.TargetPicked` is logged for every well-formed `StartRaid`. Onboarding `FirstRaid` follows
+from an async `raid_started`. The tutorial den logs no raid event.
+
+`raided_offline` is logged on the defender when they are in the server that saved the debit,
+otherwise on the raider (`attributedTo = "Raider"`), since a profile no server holds has no Player.
+
+Economy call points (P2.8c): IncomeService logs `egg_bought` (price 0 for the rescue egg),
+`critter_placed` (PlaceCritter only, not auto-placement) and `glow_collected` (player collects; the
+auto-collect pass logs only its economy flows, to spare the per-player budget). PurchaseService
+logs `purchase` once per first grant of a receipt (never a redelivery) and once per pass purchase
+MarketplaceService confirms. Economy flows: Glow source `Collect`; Glow sinks `Egg`, `DenUpgrade`,
+`GearUpgrade`; DenGlow source `DenOfflineIncome` (the offline gap, when the first accrue of a load
+pays it) and `DenIncome` (online income summed inside the Glow-factor helper and logged before each
+collect and at the leave, not per accrue); DenGlow sink `DenCollect`. `RaidLoot` and `DenRaided`
+are EscrowService's. `rebirth` and the `Rebirth` sink wait for the rebirth request, which is not
+served yet (D-026's escrow check first).
+
+## Notification opt-in remotes (P2.7c, D-059)
+
+`ExperienceNotificationService:PromptOptIn` is client-only, so NotificationService (created even
+when `Flags.notifications` is off, so clients can `WaitForChild` them; inert while off) owns two
+additive remotes in `ReplicatedStorage.Remotes`:
+
+| Remote | Shape | Limit / 10 s | Rules |
+| --- | --- | --- | --- |
+| `Net.Pushes.PromptNotificationOptIn` | RemoteEvent, no payload | | Sent to the raider right after their first successful raid when the 30-day rule allows. At most one pending per player. The client checks `CanPromptOptInAsync`, calls `PromptOptIn`, then reports |
+| `Net.Requests.ReportOptInResult` | RemoteEvent `({ shown: boolean, accepted: boolean })` | 3 | Accepted only while a push is pending for that player (cleared on use or leave). `NotificationRules.cleanOptInReport`: both booleans, `accepted` needs `shown`; malformed is ignored and the prompt stays pending. `shown = true` saves `promptedAt` (30-day clock) and logs `optin_result`; `shown = false` clears the pending prompt, saves nothing |
+
+`optin_prompted` is logged at the push. Nothing new is persisted.
+
 ## Money model
 
 - `stored`: Glow in the den. Accrues lazily. Stealable (25% per raid, capped by what is there).
@@ -136,9 +360,32 @@ ProfileStore does, so a live write names exactly its parties.
   `storedUpdatedAt` as they were.
 - `Net.DenState.ratePerSecond` and `storageCap` are unboosted (`denRate`, `storageCap`).
   Showing a boosted rate would be a contract change.
-- **P2.8 gate.** `EscrowService` and `Matchmaking` still accrue at factor 1. Both must pass
-  the player's factor, or accrue after a call that did, before `Config.Flags.purchases` turns
-  on. This is a hard gate for P2.8, not an optional TODO.
+- `Net.DenState.vaultSlots` (P2.8c, additive): the Vault slots the player can fill now,
+  `Economy.vaultCapacity(profile, extra)`: saved `vaultSlots` (1 + rebirths) plus 1 while the vault
+  slot pass's perk is active (owned, purchases on, policy known unrestricted). Critters already in
+  the Vault stay when it drops, so the Vault can hold more than this. `Economy.denState(profile,
+  extraVaultSlots?)`; IncomeService passes the pass's slot in every push and in `GetDenState`, and
+  PurchaseService re-pushes after the policy answer or a pass purchase turns a perk on.
+- **The Glow-factor helper (P2.8).** Server code accrues and collects only through
+  `IncomeService.accrue(profile, now)` and `IncomeService.collect(profile, now)`, and a player's
+  factor changes only through `IncomeService.setGlowInputs(userId, change, now)`, which accrues
+  at the old factor first (see Purchases below). A profile that is not the one loaded in this
+  server for its player accrues at factor 1 (offline income is unboosted). A source guard
+  (`PurchaseSource.spec`) fails if `Economy.accrue`, `Economy.collect` or their boosted forms
+  appear in `src/Server` outside the helper's markers.
+- **P2.8 gate.** Every online accrue goes through the helper: no factor-1 accrue of an online
+  player remains, and the guard's `PENDING` is empty. Landed in P2.8b (data, #132): the escrow
+  store's `loadProfile` accrues through `IncomeService.accrue` (every profile it loads is loaded in
+  that server, so online), and `DataService.seedTestSession` (Studio only) accrues through the same
+  helper, handed to DataService by `EscrowService.start` (`DataService.setGlowAccrue`; DataService
+  cannot require IncomeService), refusing before any change when none is registered. Landed in
+  P2.8m (matchmaking, #133): `SnapshotService` accrues through `IncomeService.accrue` before
+  `Matchmaking.buildSnapshot`, whose own accrue is then a no-op. The guard (`PurchaseSource.spec`)
+  still fails if a new `Economy.accrue`, `Economy.collect` or `Economy.changeGlowInputs` call
+  appears in `src/Server` outside the helper's markers, or if a snapshot is built without the
+  helper's accrue first, and it keeps `Config.Flags.purchases` off while any such site exists.
+  `Escrow.debitAbsentProfile` accrues an absent (offline) defender at factor 1, which is correct
+  while VIP is online-only (D-061 (2)); reversing `vipBoostsOffline` must revisit it.
 
 ## Escrow
 
@@ -154,8 +401,10 @@ Each arrow is two single-key writes; every step is idempotent by `raidId`
 1. A critter uid exists in exactly one place: one profile, or in flight for one raid.
 2. Glow is conserved. A Live debit takes up to `glowRequested` from `stored`. An Async debit
    (P1.1) takes the raid's share (`RaidRules.lootGlow`'s share, revenge bonus included) of
-   `stored` as it is at the debit, which the server accrues to the debit first (Money model; for
-   a defender no server holds, `Escrow.debitAbsentProfile` inside the one atomic write):
+   `stored` as it is at the debit, which the server accrues to the debit first (Money model: a
+   defender loaded in that server at their own factor, through `IncomeService.accrue` (P2.8b);
+   for a defender no server holds, at factor 1 by `Escrow.debitAbsentProfile` inside the one
+   atomic write):
    the record's `glowRequested` (the snapshot's figure) is only the estimate the raid showed.
    Neither ever takes more than is stored, and the raider is credited exactly what was debited.
 3. Repeating any step changes nothing after the first success.
@@ -349,7 +598,7 @@ EscrowService and RaidService must call it before starting any raid or transfer.
 | --- | --- | --- |
 | `raids` | Master switch: starting any raid or escrow transfer of any kind (live, async, revenge) | `true` |
 | `asyncRaids` | Additionally gates async raids and revenge raids (new `Async` transfers, and any transfer with `isRevenge`); needs `raids` on too | `false` |
-| `purchases` | Robux products (PurchaseService), and Robux-linked Glow multipliers (`Economy.glowBoostFactor`'s `purchasesEnabled`, D-032) | `false` |
+| `purchases` | Robux products and passes (PurchaseService: offers, perks, receipts), and Robux-linked Glow multipliers (`Economy.glowBoostFactor`'s `purchasesEnabled`, D-032) | `false` |
 | `trading` | Trading (post-launch) | `false` |
 | `notifications` | Experience notifications (NotificationService) | `false` |
 
@@ -414,7 +663,9 @@ The last three are Kian's launch values, tuned in Phase 3 from live data (P3.9).
 - Only the den's owner can start one, and it applies to live raids only.
 - It blocks ENTRY only. Raiders already inside can leave, but a carried critter drops at the
   border.
-- Lockdown blocks every live raider, revenge included (D-013).
+- Lockdown blocks every live raider, revenge included (D-013). The one exception is a finished
+  lockpick (Gear, below): it lets that raider in for that one Lockdown, and never lets a critter
+  out (it still drops at the border).
 - The cooldown counts from the END of a Lockdown (decision D-011). For a Lockdown started at
   server time `start`: `LockdownUntil = start + lockdownSeconds` (when it ends) and
   `LockdownReadyAt = LockdownUntil + lockdownCooldownSeconds` (the earliest the owner can start
@@ -467,6 +718,78 @@ own server (RaidService + `Raid/AsyncRaid.luau`; rules in `RaidRules`, "Async ra
   `transferAsync`'s 7th argument.
 - StartRaid fails closed when the owner's presence cannot be read (`PresenceUnknown`), and also
   honours, until the den's next snapshot, the shield of an escape this server just completed.
+
+## Gear
+
+Raider gear (P2.10, D-059): `src/Server/Raid/Gear.luau` applies it, the rules are pure in
+`src/Shared/GearRules.luau`, tuning is `Config.Gear`. Levels are the profile's `gear` field
+(`Profile.gearLevel`, 0 = not owned, C6). Raid code only reads them; buying and upgrading is
+economy's (below).
+
+- `Net.Requests.UseGear` `(gearId, target?) -> GearUseResult` (`ok`, `reason?`, `readyAt?`,
+  `charges?`), `Net.Limits.UseGear` (6 per 10 s). `target` is a Vector3 aim point, used by the
+  grapple only. The server checks, in order (`GearRules.canUse`): a known id, level >= 1, the raid
+  kind (the lockpick is refused in a pocket: `LiveOnly`), no lockpick under way, the cooldown, the
+  async raid's charges, free hands (grapple, lockpick), no trap slow on (grapple, coil). Then each
+  effect's own checks; the cooldown and a charge are spent only when the effect happened.
+  `readyAt` is server time (`workspace:GetServerTimeNow()`). `reason` is a `GearRules.Reason`.
+- `Net.Requests.GetGear` `() -> { GearSlot }` (`id`, `level`, `readyAt` (0 = ready), `charges?`
+  (in an async raid), `liveOnly`), in `Profile.GEAR_IDS` order. `Net.Limits.GetGear` 5 per 10 s.
+- `Net.Pushes.GearUsed` `(GearEvent)`, effects only: `state` `"Used"`, `"Done"` /
+  `"Interrupted"` (a lockpick), `"Ended"` (a decoy popped early); `gearId`, `userId`, `at`, and
+  per item `endsAt`, `position`, `from`, `direction`, `radius`, `plot`, `reason`. To every player
+  for the shared world, to the raider only for a pocket.
+- `Net.Requests.UpgradeGear` `(gearId) -> boolean`, served by IncomeService (P2.8c), Glow only,
+  never Robux. `Net.Limits.UpgradeGear` 5 per 10 s; the den accrues through the helper first.
+  `Economy.buyGear(profile, gearId, now, shop)` buys level 1 or upgrades one level: it checks a
+  finite `now`, a known id, the gear kill switches (`GearRules.switchedOn(Config.Gear, id)`, so
+  `Config.Gear.enabled` false or the lockpick's own switch refuses), not at max level, a price that
+  is a positive finite number (`GearRules.upgradeCost(gearId, level)`, level 0 = buying it), and
+  banked Glow >= the price (stored Glow never counts; a NaN balance is never enough). Then it
+  writes `Profile.setGearLevel(level + 1)` and spends, in one call that never yields. `shop` passes
+  GearRules' and Profile's functions in, because Economy cannot require them (they require
+  RaidRules, which requires Economy). On success the server fires `DenChanged`; the client asks
+  `GetGear` for the new level. A purchase mid-raid changes that raid's async charges only from the
+  next raid (charges fill at raid start).
+- Cooldowns and async charges are server memory, per player, cleared on leaving. Gear works only
+  while `raids` is on (RaidService's `Escrow.canStartTransfer(Config.Flags, "Live", false)`).
+- Gear kill switches (D-068), inside `Config.Gear`, not `Config.Flags`, checked by
+  `GearRules.canUse` (`GearRules.switchedOn`) right after the id. Missing reads as on; anything
+  but `true` or missing is off. Off refuses new `UseGear` calls with `SwitchedOff` and changes
+  nothing else (running effects finish, `GetGear` still answers, held lockpick passes stay).
+
+  | Switch | Turns off | Default |
+  | --- | --- | --- |
+  | `Config.Gear.enabled` | Every gear item | `true` |
+  | `Config.Gear.items.lockpick.enabled` | The lockpick only (it narrows D-013; Kian decides at the gate) | `true` |
+
+| Item | Live (shared world) | Async (pocket) |
+| --- | --- | --- |
+| `grapple` | Zip up to `range` studs (horizontal) to a point in server line of sight, with ground under it, at most `maxRise` higher. Never while carrying, never while trapped, never into a den whose Lockdown would push you out | Same, landing on the pocket floor only |
+| `smoke` | A cloud (`radius`, `seconds`). A carrier inside any cloud is tagged at `tagRangeShare` x `Config.LiveRaid.tagRange` | Guards cannot see a raider inside their own cloud (they still tag one they walk into) |
+| `decoy` | A dummy running ahead (`speed`, `seconds`), display only; popped by any other player within tagRange | A guard that sees it chases it instead of the raider; popped when a guard reaches it |
+| `speedCoil` | Walk speed x (1 + `speedBonus`) for `seconds`. A carrier is never sped past the normal walk speed. The carry speed checks allow the coil until `coilGraceSeconds` after it ends | Same |
+| `lockpick` | Stand outside a locked-down den, within `range` of its border, for `pickSeconds`; moving more than `moveTolerance`, the owner within tagRange or the Lockdown ending breaks it. Done: that Lockdown lets you in (`Lockdown.grantPass`) | Refused (`LiveOnly`): a pocket has no Lockdown, and the offline owner cannot answer it |
+
+`Config.Gear`: `enabled` (true), `maxLevel` (5), `upgradeCostGrowth` (1.8: level L costs `price` x 1.8^(L-1)),
+`coilGraceSeconds` (0.5) and `items.<gearId>` with `price`, `cooldownSeconds`, `asyncCharges`
+(floored; 0 for the lockpick) and the effect sizes above. A key with a `<key>PerLevel` partner is
+`key + perLevel x (level - 1)` (`GearRules.value`, level clamped to 1..maxLevel). Every effect is
+shorter than its own cooldown, so a player has at most one smoke and one decoy out (spec).
+
+| Item | Price | Cooldown (s) | Effect at level 1 | Per level |
+| --- | --- | --- | --- | --- |
+| `grapple` | 2,500 | 20 | range 24, maxRise 6 | cooldown -2, range +3 |
+| `smoke` | 1,500 | 35 | 5 s, radius 8, tagRangeShare 0.5 | cooldown -2, +0.5 s, radius +0.5 |
+| `decoy` | 2,000 | 30 | 5 s at 12 studs/s | cooldown -2, +1 s |
+| `speedCoil` | 3,000 | 40 | 4 s, +15% | cooldown -2, +0.5 s, +4% |
+| `lockpick` | 5,000 | 90 | pick 8 s, range 6, moveTolerance 2 | cooldown -5, pick -1 s |
+
+Async charges: 1 per raid, 2 from level 5 (`asyncCharges` 1 + 0.25 per level, floored). Prices
+and sizes are launch guesses: economy tunes prices, raid tunes effects.
+
+Studio only: `ServerStorage.GearTestHook` (`level <0-5>|off`, `use <gearId> [x y z]`, `reset`,
+`status`) overrides levels in server memory for playtests; it never writes a profile.
 
 ## Replays
 
@@ -585,6 +908,32 @@ grab request (before the hold starts and before `BeingRaidedLive` reaches the ow
 it as `transferLive`'s last argument on every attempt. It shows the state with the display-only
 den attributes `LiveProtected` and `LiveGrabReadyAt` (Replicated attributes).
 
+## Raid onboarding: new-player shield and tutorial den (P2.6r, D-063, D-064)
+
+- **New-player shield** (Appendix C step 6). `Config.Protection.newPlayerLiveShieldSeconds` (30
+  min): `RaidRules.canGrabLive` refuses `NewPlayerShield` while the den owner's `createdAt` is
+  younger (`RaidRules.newPlayerShielded`; a corrupt `createdAt` reads as an old account). It comes
+  right after the owner checks, is absolute (revenge does not break it), and hides the den's steal
+  prompts. It only protects the new player's den; they can still steal. Nothing is saved. Async
+  raids need nothing new: new-player protection (48 h, `RaidRules.protectedUntil`) already keeps
+  them out of `Matchmaking.pickCandidates` and fails `RaidRules.canRaid` at `StartRaid`.
+- **Tutorial den** (Appendix C step 4, `Raid/TutorialDen.luau`). A server-owned den with no
+  defender profile and one `Economy.TUTORIAL_CRITTER_SPECIES` critter, built for a player only
+  while `RaidRules.tutorialDenOpen(Profile.onboardingStatus(profile))` (the next step is
+  `stealHome`) and `IncomeService.tutorialCritterAvailable(player)`, and destroyed when either
+  stops. Placement: on the street in front of the player's own den, den-local
+  (`Plots.Layout.tutorialX`, `tutorialZ`) = (0, 42), radius `tutorialRadius` 5
+  (`Plots.tutorialPosition`), clear of the 8 dens, the plaza, lamps and props (tested); about 4
+  parts. Grab: its pad's `StealPrompt`, a server-timed hold, `RaidRules.canGrabTutorial` (its own
+  player only, still open, not busy, `Config.LiveRaid.grabRange`), `Net.Limits.GrabCritter`.
+  Carry: the live carry rules (`carryWalkSpeed`, `carryStep`) with no owner (no tag), no Lockdown,
+  no live loss rule and no kill switch. Escape into the player's own den calls only
+  `IncomeService.grantTutorialCritter(player)` (no Escrow; it claims `stealHome` itself, once per
+  player ever, so it cannot be farmed). `RaidEnded` without `reason`: a drop is
+  `{ raidId = "", escaped = false }` like a live drop; the escape is
+  `{ raidId = RaidRules.TUTORIAL_RAID_ID ("tutorial"), escaped = <granted>, speciesId, glow = 0 }`.
+  `"tutorial"` is never an escrow raidId or a replay.
+
 ## Replicated attributes
 
 Attributes the server sets on Instances so clients can draw state without a remote. All are
@@ -600,26 +949,53 @@ server-written and display-only:
 | Instance | Attribute | Type | Meaning |
 | --- | --- | --- | --- |
 | Player | `Plot` | number | Plot index of the player's den; absent when they have none |
-| Player | `CarryingUid` | string | uid of the critter being carried; `""` (or absent) when not carrying |
+| Player | `CarryingUid` | string | uid of the critter being carried (`"tutorial"` for the tutorial den's); `""` (or absent) when not carrying |
 | Player | `CarryingSpecies` | string | Species id of that critter; `""` (or absent) when not carrying |
+| Player | `TutorialDenPosition` | Vector3 | Top of the player's tutorial den pad while it is open (guidance); absent otherwise (P2.6r) |
 | Player | `RaidLogSeenAt` | number | Unix seconds the player last opened their raid log, as of this session's profile load; 0 = never |
 | Den Model `Den<plot>` | `Plot` | number | The den's plot index |
 | Den Model | `OwnerUserId` | number | Owner's userId; 0 when unowned |
 | Den Model | `LockdownUntil` | number | When the current Lockdown ends; absent or past = none active |
 | Den Model | `LockdownReadyAt` | number | When the owner can start the next Lockdown; absent or past = ready |
 | Den Model | `LiveProtected` | boolean | `RaidRules.liveProtected` for the owner now: no live steals while true. Can flip during the day (D-036); false from the UTC day roll; absent = false |
+| Den Model | `NewPlayerShieldUntil` | number | When the owner's 30-minute new-player shield ends (D-063); absent once over |
 | Den Model | `LiveGrabReadyAt` | number | When grabs reopen after the den's last live loss (`RaidRules.liveGrabReadyAt`, D-031); absent or past = open |
 | Pad Part | `PadIndex` | number | The pad's number |
+| Model `workspace.TutorialDens.TutorialDen<userId>` | `OwnerUserId` | number | The one player who can use this tutorial den (P2.6r) |
 | Critter Model | `CritterUid`, `SpeciesId`, `Tier` | string | Which critter this model draws |
 | Critter Model | `PadIndex`, `OwnerUserId` | number | Where it sits and whose it is |
 
 ## Eggs
 
-`Config.Economy.eggMaxTier` (`"Uncommon"` at launch) is the highest tier a bought egg can hatch.
-Tiers up to it keep their `Config.EggOdds` ratios, renormalized to sum to 1
-(`Economy.rollTierUpTo`): Common 0.6875 and Uncommon 0.3125 today, tested in `Config.spec`.
-Phase 2 raises it to `"Mythic"`. The rescue egg rolls from its own Common-only table (from
+`Config.Economy.eggMaxTier` is the highest tier a bought egg can hatch. Tiers up to it keep
+their `Config.EggOdds` ratios, renormalized to sum to 1 (`Economy.rollTierUpTo`). It was
+`"Uncommon"` through Phase 1 (Common 0.6875, Uncommon 0.3125); Phase 2 raised it to `"Mythic"`
+(D-003, P2.4), so a bought egg hatches at the published `EggOdds` weights (Common 55%, Uncommon
+25%, Rare 12%, Epic 6%, Legendary 1.8%, Mythic 0.2%), tested in `Config.spec`. Secret critters are
+event-only and never in `EggOdds`. The rescue egg rolls from its own Common-only table (from
 P0.4b) and ignores `eggMaxTier` (decision D-004).
+
+**Onboarding egg price** (decision D-070, P2.6f, issue #146). `Config.Onboarding` is a new,
+additive table:
+
+| Key | Type | Value | Meaning |
+| --- | --- | --- | --- |
+| `Config.Onboarding.buyEggPrice` | whole number of Glow, at least 0 | `50` | What a paid egg costs while the player's next onboarding step is `buyEgg` |
+
+`Economy.paidEggPrice(denLevel, onboarding: Net.OnboardingStatus?)` is the price of a paid egg for
+this player now: `buyEggPrice` when `onboarding.complete == false` and `onboarding.nextStepId ==
+"buyEgg"` (`Economy.ONBOARDING_EGG_STEP`), otherwise `Economy.eggPrice(denLevel)`. Normal price for
+a nil, finished or skipped status (saves from before onboarding read as finished), any other next
+step, a malformed status (NaN `step` included), or a `buyEggPrice` that is not a whole number at
+least 0 and below the normal price. `Economy.eggCost(profile, onboarding?)` and
+`Economy.buyEgg(profile, now, roll, onboarding?)` take the same optional status (omitted = normal
+price). The server passes `Profile.onboardingStatus(profile)` (Economy cannot require Profile) and
+reports `buyEgg` right after a paid egg hatches, before analytics or the den push, so the
+discount is one egg per player, ever. Same odds as any paid egg (`eggMaxTier`); the rescue egg and
+its check (`Economy.isRescueEgg`, against the normal price) are unchanged. Clients showing an egg
+price use `Economy.paidEggPrice(denState.denLevel, <their last OnboardingStatus>)`; the station's
+`ProximityPrompt.ObjectText` already does the same on the server. Numbers:
+`lune run tools/sim/onboarding.luau`.
 
 Glow is earn-only at launch (D-028, amended by D-030): no product ever grants Glow directly.
 Robux-bought Glow multipliers (VIP, and the "Lantern Night" server boost from D-029) only
@@ -668,6 +1044,102 @@ Values live in `Config.Boosts`:
 
 Additive means VIP plus Lantern Night is 1 + 0.5 + 0.5 = 2.0×, not 1.5 × 1.5. Adding or removing
 a key is a contract change; `Config.spec` checks the keys and that every value is non-negative.
+
+## Purchases
+
+P2.8 (decisions D-028, D-029, D-030, D-032, D-061). Nothing sold is random, nothing grants Glow
+for Robux, and nothing sells back a stolen critter. Everything is off while
+`Config.Flags.purchases` is false.
+
+### Catalog: `Config.Purchases` (additive Config table, D-059)
+
+| Key | Meaning |
+| --- | --- |
+| `vipBoostsOffline` | `false` (D-061 (2)): VIP's Glow bonus counts online only; the offline gap accrues at 1. `true` pays the gap at the VIP factor on join (never Lantern Night) |
+| `autoCollectSeconds` | 30: how often the auto-collect pass banks stored Glow while online |
+| `currentEventId` | the event the event pass is sold for; `""` = none, so not offered |
+| `passes.<key>` | `{ id, price, robuxLinked, offerRestricted }`: `vip`, `vaultSlot`, `autoCollect`, `raidScout`, `denTheme`, `gearSkin`, `escapeEmote` |
+| `products.<key>` | the same plus `kind` (`Economy.PRODUCT_KINDS`: `shield`, `lanternNight`, `eventPass`, `accessory`) and, for accessories, `accessoryId` (a permanent save key in `PlayerProfile.accessories`) |
+
+- `id` 0 = not created in the Creator Dashboard: never offered, granted or checked.
+- `robuxLinked`: the item raises or protects Glow. Its effect applies only to a player whose
+  PolicyService `ArePaidRandomItemsRestricted` is known `false`; restricted or unknown fails
+  closed. For VIP only the Glow bonus is linked (`glowBoostFactor`).
+- `offerRestricted`: whether a restricted (or unknown) player is offered it at all. A receipt for
+  an item the player may not get answers `NotProcessedYet` and grants nothing.
+- Reversing a D-061 default is one value: an item's `robuxLinked` or `offerRestricted`, or
+  `vipBoostsOffline`. `Purchases.spec` pins the audit: every Glow-raising item is `robuxLinked`,
+  Lantern Night and VIP (D-065) are not offered to restricted players, no product kind is random
+  or grants Glow.
+- Pass ownership: `UserOwnsGamePassAsync` at join, and after `PromptGamePassPurchaseFinished`
+  only once `UserOwnsGamePassAsync` confirms it (a few retries; still false = not owned).
+
+Pure rules (Economy): `purchaseOffered(item, policy)`, `perkActive(item, owns, policy)`
+(policy = `{ paidRandomRestricted?, purchasesEnabled }`), `productById(productId)`,
+`vaultCapacity(profile, extraVaultSlots?)` and `place(..., isLocked?, extraVaultSlots?)` (the
+vault slot pass adds an unsaved slot; a lower capacity never moves a critter out of the Vault),
+`extendLanternNight(endsAt, now)` (a purchase extends a running Lantern Night by
+`lanternNightSeconds`; the bonus never stacks).
+
+### Glow factor state
+
+`Economy.GlowFactorState` = `{ inputs = { vip, paidRandomRestricted?, lanternNightUntil }, joined }`,
+one per player in IncomeService. The factor is derived from the inputs at each moment, never
+stored. `Economy.changeGlowInputs` (only called by `IncomeService.setGlowInputs`) accrues at the
+old inputs, then applies a change; a bad value fails closed (`vip` false, restriction unknown, no
+Lantern Night). `Economy.accrueBoosted`: the first accrue of a newly loaded profile pays the
+offline gap at `offlineGlowFactor` (1 at launch) and marks it joined; later ones pay the online
+factor, split at `lanternNightUntil` when the period spans it, so Lantern Night ends without a
+timer. A new state starts with the restriction unknown, so the factor is 1 until PolicyService
+answers. IncomeService does the final accrue in `DataService.onProfileReleasing`.
+
+### ProcessReceipt
+
+`Economy.processReceipt(steps)` orders the steps; PurchaseService supplies them:
+
+1. `Profile.hasReceipt`: a redelivery grants nothing, and answers `PurchaseGranted` only after
+   `DataService.saveNow` confirms saved data holding the receipt, else `NotProcessedYet`.
+2. May it be granted now (known product, `purchaseOffered`, the grant possible: a shield below
+   the stack cap, an event running and its pass not owned, a valid accessory id)? No:
+   `NotProcessedYet`, nothing written.
+3. `Profile.recordReceipt`: false here is bad input (step 1 caught redeliveries):
+   `NotProcessedYet`, nothing granted.
+4. The grant, in the same step as the record, no yield between.
+5. `DataService.saveNow` confirming `receipts[PurchaseId]` in the saved data, then
+   `PurchaseGranted`; a failed save is `NotProcessedYet`.
+
+Before step 1, while the player is in the server, PurchaseService waits up to 60 s for the
+profile to load and, for a first grant of a Robux-linked product, for the PolicyService read to
+finish, then fetches player and profile again. Roblox may redeliver only at join, before the
+load (which waits for a dead server's lock after a forced shutdown). The player gone, the profile
+still not loaded, or an error anywhere: `NotProcessedYet`. `IncomeService.refresh` after a grant
+runs on its own thread, so it can never turn a saved grant into `NotProcessedYet`.
+`Purchases.spec` simulates forced shutdowns at every step with redeliveries: each purchase is
+granted exactly once.
+
+### Shop offers
+
+`Net.Requests.GetShopOffers` `() -> ShopOffers` (P2.8c, additive), served by PurchaseService,
+`Net.Limits.GetShopOffers` 3 per 10 s. `ShopOffers = { policyKnown: boolean, offers: { ShopOffer } }`,
+`ShopOffer = { key, kind, id, price }`: `key` the `Config.Purchases` key, `kind` `"pass"` or the
+product's kind, `id` the Creator Dashboard id to prompt, `price` in Robux. The list is
+`Economy.shopOffers(Config.Purchases, policy, ownsPass)`: every item `purchaseOffered` allows,
+minus passes the player owns and the event pass while `currentEventId` is `""`; passes first, then
+products, each sorted by key. It waits up to 10 s for the player's PolicyService answer, then
+answers either way: a restricted player, or one whose policy is still unknown (`policyKnown`
+false), never sees a Robux-linked item unless its `offerRestricted` is true (D-061, D-065; at
+launch only `denTheme`, `gearSkin`, `escapeEmote`). Purchases off, or every id still 0: empty.
+Ask again after a purchase; the server re-checks everything at the receipt anyway.
+
+### Lantern Night announcement
+
+`Net.Pushes.ServerAnnouncement` fired to each client with kind `"LanternNight"` and payload
+`{ buyerUserId: number, buyerName: string (display name), endsAt: number (unix seconds),
+boosted: boolean }` on every purchase (start or extension), and once to a player who joins while
+one runs (after their PolicyService read, naming the latest buyer). `boosted` (P2.8c, additive) is
+whether the +50% applies to that recipient: purchases on and their policy known unrestricted. A
+client must not claim a boost, or show a buy button, when it is false. The boost lives in the
+server's memory; a shutdown ends it.
 
 ## Tradeability
 
