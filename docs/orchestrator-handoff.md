@@ -4,29 +4,31 @@ Updated 2026-10-29. Read this first on startup, then docs/progress.md. Follow th
 "Context discipline" (section 2).
 
 ## Phase
-Phase 1 gate APPROVED by Kian (2026-10-29), tuning #96 included; landed via preview/phase1.
-Do not start Phase 2 until Kian says so. Previously: Phase 1 at its human gate. All tasks coded, checked and reviewed, but nothing past #91 is merged:
-the permission check refuses `gh pr merge` (D-044). Gate report posted (see Gate history).
+Phase 2 is at its human gate (gate report: docs/gate-report-phase2.md). Do not start Phase 3 or
+cross the gate until Kian approves. Everything is folded into `preview/phase2` (c6521f7 incl. the UI redesign P2.13, 662 tests,
+0 fail); nothing is merged into integration (merge refused, D-058).
 
 ## In flight
-Nothing. Open PRs: #92-#110 (minus #91/#89 merged). `preview/phase1` (a6ad68f) = every PR except
-#96 merged in order, conflicts resolved, 340 tests green. Ledger PR #93 holds D-041..D-054.
+Nothing. Open: #116 (Phase 1 ledger), the Phase 2 ledger PR (stacked on #116), #138 (tuning
+PROPOSAL, not in preview), plus older stacked PRs that GitHub still shows open (#118-#130, #87) but
+whose commits are all in preview/phase2.
 
 ## Next (after Kian)
-1. Kian merges (preview/phase1 in one go, or PR by PR per docs/playtests/phase1.md) and decides
-   #96 (P1.8 tuning).
-2. Integration agent: fast-forward the main checkout, run the single-client pass (escrow PRs get
-   their own run), then the 30-min soak (P1.10). File fixes as tasks.
-3. asyncRaids on only after every pre-P1.1 server has shut down (D-049).
-4. Phase 1 gate playtest with friends (deferred multi-client list in progress.md).
+1. Kian lands #116, preview/phase2 → integration (one PR), the ledger PR; picks #138's option.
+2. Integration agent: fast-forward the main checkout (never switch branches), Studio pass on
+   integration, then the 4-client session with testers.
+3. Fill Creator Dashboard ids (Config.Purchases, notification MESSAGE_IDS) when Kian sends them.
+4. When credits return: P2.1 Gate 1 picks, P2.2 kit generation, P2.11 audio (D-057).
+
+## Pending
+P2.13f screenshot pass vs the design canvas: retry with Kian's screen awake (integration agent, D-060 method).
 
 ## Ask Kian
-- Restart Studio/MCP plugin (wedged); test escrow p11-sd-1 pending into his real account (D-055).
-- Merge permission/merges (D-044); #92 first.
-- P1.7/P1.8 pacing: approve ~3-week first rebirth, pick another, or keep values (D-045).
-- P2.8 product questions (not urgent).
+Merges; #138 tuning; lockpick rule (D-068); product definitions and refund questions (D-061,
+D-065); storage-full notification; credits; paid-randomness mini-phase stays out (CLAUDE.md rule 6).
 
 ## Remember
-- Ledger worktree: $CLAUDE_JOB_DIR/tmp/wt-ledger (job 26a0a7a7), branch ledger-p1-wave1 (#93).
-- Never switch branches in Kian's main checkout (Rojo); fast-forward only.
-- integration at b075020 (271 tests): #88, #89, #91 merged this phase.
+- Ledger worktree: $CLAUDE_JOB_DIR/tmp/wt-ledger2 (job 26a0a7a7), branch agent/integration/ledger-p2.
+- Preview worktree: $CLAUDE_JOB_DIR/tmp/wt-preview2 (integration agent).
+- Studio: healthy at the end of the run, Edit mode, nothing saved; StudioMemoryProfiles = true.
+- Never switch branches in Kian's main checkout (Rojo).
