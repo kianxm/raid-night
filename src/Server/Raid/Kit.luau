@@ -3,7 +3,7 @@
 	Kit (owner: raid agent): builds world pieces through one lookup (P2.3, the world swap seam).
 	The piece list, roles and authoring convention are in Shared/WorldKit.luau.
 
-	Piece names are the asset manifest's ids (assets/kit/manifest.json): den_base, pad,
+	Piece names are the WorldKit piece ids (Shared/WorldKit): den_base, pad,
 	vault_door, plaza, lamp_post, trap_<kind>, the street props, plus seam-only pieces.
 	For a piece name, the art template is:
 	  1. ServerStorage.WorldKit.<name> (a Model or a BasePart), else

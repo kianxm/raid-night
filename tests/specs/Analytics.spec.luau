@@ -42,7 +42,7 @@ end
 
 -- The event names in the playbook's Appendix A table.
 local function appendixA(): { [string]: true }
-	local text = source.read("docs/playbook.md")
+	local text = source.read("design/ANALYTICS.md")
 	local first = string.find(text, "# Appendix A: Analytics events", 1, true)
 	local last = string.find(text, "Funnels:", first, true)
 	expect.truthy(first and last, "Appendix A found")

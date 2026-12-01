@@ -1,7 +1,8 @@
 # Style bible
 
-Every asset, human-made or generated, follows this page. Prompts are built from the blocks at
-the bottom by `tools/assets/build_prompts.luau`, so editing a block here means editing it there.
+Every asset follows this page, whatever its source. Where assets come from, and the licence
+rules, are in the vault's `Playbook/25 Assets and Art.md`; each asset is tracked in
+`assets/LEDGER.md`. The earlier image-generation pipeline was removed on 2026-11-30.
 
 ## The look in one line
 
@@ -47,11 +48,7 @@ Chunky, toy-like night critters glowing softly in a dark navy moonlit town.
   and head designed for its species (never a generic toy face), a strong glow, aura and motes.
   Mythic is celestial and layered. Secret is otherworldly, unlike any animal, the most
   spectacular critter in the game. Aura and motes share the glow color and do not count as a
-  second glowing feature. Legendary and above get a fuller signature design in
-  `tools/assets/Prompts.luau`.
-- **Style reference: the mouse only** (Kian, 2026-10-29). `ref-01.png` is a mouse, and its round
-  ears and face leak into any critter it is passed with. Only `dusk_mouse` is generated with it;
-  every other critter relies on the STYLE block's words for the matte vinyl finish.
+  second glowing feature. Legendary and above get a fuller signature design.
 - **Mutations are done in-engine**, not as new models: Shiny (sparkle overlay), Moonlit
   (pale blue rim light), Haunted (translucent + green wisps), Golden (gold material swap).
 - **Originality:** never resemble an existing character, mascot, brand or franchise.
@@ -80,25 +77,16 @@ for numbers and titles, one clean sans for body. Every screen readable at phone 
 - **Music:** lo-fi night loop for dens; tenser plucked-strings loop during raids.
 - **Critter idles:** tiny, cute, never annoying on loop. Keep them under 1 second.
 
-## Prompt blocks
+## Animation briefs
 
-The prompt text (STYLE, AVOID, EXPRESSION, the tier wow ladder, body plans, each critter's glow and
-signature design) lives in `tools/assets/Prompts.luau`, and `tools/assets/build_prompts.luau`
-writes it to `assets/jobs/`. Change it there; this page holds the rules it follows.
-
-**ANIMATIONS** (written to `brief.json`, not to image prompts)
-> denIdle: happy idle in the den: {idle}
->
-> carried: sneaky walk while carried: tiptoes in the air and glances side to side, in on the
-> heist, never struggling
->
-> stolen: gotcha pose when stolen: a quick {personality} gotcha, in on the joke, never sad or
-> scared
+- **denIdle:** happy idle in the den, from the critter's `idle` field in `src/Shared/Data/Critters.luau`.
+- **carried:** sneaky walk while carried: tiptoes in the air and glances side to side, in on the
+  heist, never struggling.
+- **stolen:** a quick gotcha pose in the critter's personality, in on the joke, never sad or scared.
 
 ## World kit
 
-Briefs for the den base, pad, vault door, the five traps, the plaza and 10 props live in
-`tools/assets/Kit.luau` and are written to `assets/kit/` by `lune run tools/assets/build_kit.luau`.
-Same look as the critters (matte vinyl, toon, night navy and slate), one glow accent per piece,
-and no glow stronger than a critter's so critters pop. `assets/kit/manifest.json` maps piece id
-to Roblox asset id and stays empty until pieces are imported.
+The den base, pad, vault door, five traps, plaza and props are the piece ids in
+`src/Shared/WorldKit.luau`. Same look as the critters (matte, toon, night navy and slate), one
+glow accent per piece, and no glow stronger than a critter's so critters pop. A piece stays
+greybox until an approved asset id is filled in.

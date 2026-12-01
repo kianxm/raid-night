@@ -1,11 +1,8 @@
 --!strict
 --[[
 	CritterVisuals and Data/CritterModels (P2.4): body source selection, tier and mutation looks,
-	effect selection, idle motion, and the ids.json mirror.
+	effect selection and idle motion.
 ]]
-
-local fs = require("@lune/fs")
-local serde = require("@lune/serde")
 
 local expect = require("../lib/expect")
 local Types = require("../../src/Shared/Types")
@@ -18,8 +15,6 @@ type Tier = Types.Tier
 type Mutation = Types.Mutation
 
 local MUTATIONS: { Mutation } = { "None", "Shiny", "Moonlit", "Haunted", "Golden" }
-local ID_FIELDS = { "model", "mesh", "texture", "icon", "animation" }
-local CLEAN = "assets/clean"
 
 local function has(list: { string }, name: string): boolean
 	return table.find(list, name) ~= nil
@@ -65,34 +60,6 @@ tests["CritterModels keys are catalog species and ids are positive whole numbers
 			expect.truthy(type(value) == "number" and value > 0 and value == math.floor(value), `{speciesId}.{key}`)
 		end
 		expect.truthy(CritterVisuals.source(ids) ~= "placeholder", `{speciesId} has a model or mesh id`)
-	end
-end
-
--- Every assets/clean/<id>/ids.json is mirrored exactly in CritterModels, and every entry has one.
-tests["CritterModels mirrors assets/clean/<id>/ids.json"] = function()
-	local mirrored: { [string]: boolean } = {}
-	if fs.isDir(CLEAN) then
-		for _, name in fs.readDir(CLEAN) do
-			local path = `{CLEAN}/{name}/ids.json`
-			if fs.isDir(`{CLEAN}/{name}`) and fs.isFile(path) then
-				mirrored[name] = true
-				local decoded = serde.decode("json", fs.readFile(path)) :: { [string]: any }
-				local entry = CritterModels[name] :: any
-				expect.truthy(entry ~= nil, `{path} exists but CritterModels has no {name} entry`)
-				if entry then
-					for _, key in ID_FIELDS do
-						local fileValue = decoded[key]
-						if fileValue ~= nil then
-							fileValue = tonumber(fileValue)
-						end
-						expect.eq(entry[key], fileValue, `{name}.{key} matches ids.json`)
-					end
-				end
-			end
-		end
-	end
-	for speciesId in CritterModels do
-		expect.truthy(mirrored[speciesId], `CritterModels.{speciesId} has no {CLEAN}/{speciesId}/ids.json`)
 	end
 end
 

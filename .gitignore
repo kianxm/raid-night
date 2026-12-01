@@ -13,11 +13,8 @@
 /ServerPackages/
 /DevPackages/
 
-# Raw AI generations are large and disposable; only cleaned, approved assets are committed.
-assets/raw/**
-!assets/raw/.gitkeep
 
-# Local secrets (Open Cloud keys, Higgsfield keys)
+# Local secrets (Open Cloud keys)
 .env
 *.key
 
@@ -26,3 +23,6 @@ assets/raw/**
 .vscode/*
 !.vscode/settings.json
 sourcemap.json
+
+# Local Claude Code settings
+.claude/settings.local.json

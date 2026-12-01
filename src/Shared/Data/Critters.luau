@@ -1,8 +1,7 @@
 --!strict
 --[[
-	Critters: the 40 launch species. Single source of truth for the game AND the asset pipeline
-	(tools/assets/build_prompts.luau reads `look`, `idle`, `personality` and `palette`
-	from here).
+	Critters: the 40 launch species. Single source of truth for the game. `look`, `idle`,
+	`personality` and `palette` are the art brief for each critter.
 
 	Rules:
 	  - `id` is permanent once shipped. Never rename or reuse an id.

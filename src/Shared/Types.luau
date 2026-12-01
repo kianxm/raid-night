@@ -29,7 +29,7 @@ export type CritterSpecies = {
 	tier: Tier,
 	glowPerSecond: number, -- base income before mutation and rebirth multipliers
 	weight: Weight,
-	look: string, -- one-line visual description; feeds asset prompts (tools/assets)
+	look: string, -- one-line visual description; the brief for whoever models it
 	idle: string, -- the funny idle animation, one line; feeds animation briefs
 	personality: string, -- one or two words, e.g. "smug"; the face in every prompt (style bible)
 	palette: { string }, -- 2-4 hex colors; first is the glow color

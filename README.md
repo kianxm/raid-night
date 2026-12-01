@@ -2,50 +2,39 @@
 
 A Roblox steal-and-collect game where your den earns, and gets raided, while you are offline.
 
-This repo is the foundation: contracts, tested core logic, agent setup and asset pipeline.
-No gameplay code is written yet, on purpose.
+Built with a team of Claude Code agents that follows the playbook in
+`/Users/kianmalakooti/Documents/RobloxVault`. The idea, its score and the build checklist are in
+that vault under `Games/Raid Night/`.
 
-## Start here
+## Start a session
+```bash
+claude --agent producer
+```
+Then say "build the next feature". The producer reads `BOARD.md`, `features.json` and the
+latest note in `handoff/`, and stops at the four gates for you.
 
-1. `docs/setup.md`: day-0 checklist (accounts, tools, Studio, Claude Code connections)
-2. `docs/design-summary.md`: what we are building
-3. `CLAUDE.md`: rules every agent follows
-4. `docs/agents.md`: how to run agents in parallel, with kickoff prompts
-5. `docs/asset-pipeline.md` and `docs/style-bible.md`: how art gets made
+## Where things are
+| File or folder | What it is |
+|---|---|
+| `CLAUDE.md` | Rules every agent follows |
+| `BOARD.md` | In progress, blocked, waiting for you, gates |
+| `features.json` | The task list. Done means `passes: true`, set only by the playtester |
+| `design/GDD.md`, `design/ARCH.md` | What the game is; how it is built |
+| `docs/contracts.md`, `docs/style-bible.md` | Detailed data and remote contract; art direction |
+| `tests/SCENARIOS.md`, `evidence/` | Playtest scenarios and what testers saw |
+| `review/` | The rubric and each scored code review |
+| `handoff/`, `DECISIONS.md` | Notes between agents; the decision log |
+| `assets/LEDGER.md` | Every external asset and its licence |
+| `src/Shared`, `src/Server`, `src/Client` | The game |
+| `tests/specs`, `tools/sim` | Lune tests and simulations |
+| `docs/archive/` | History from before the playbook retrofit (2026-11-30) |
 
-## What is already done
-
-| Piece | Where | Status |
-| --- | --- | --- |
-| Shared contracts (types, remotes, config) | `src/Shared/Types.luau`, `Net.luau`, `Config.luau` | Done |
-| 40 launch critters | `src/Shared/Data/Critters.luau` | Done, validated |
-| Economy math | `src/Shared/Economy.luau` | Done, tested |
-| Raid rules (shields, caps, protection, revenge) | `src/Shared/RaidRules.luau` | Done, tested |
-| Matchmaking and snapshots | `src/Shared/Matchmaking.luau` | Done, tested |
-| Escrow (no-dupe transfers) | `src/Shared/Escrow.luau` | Done, 1,000-raid crash simulation |
-| Profile defaults and migrations | `src/Shared/Profile.luau` | Done |
-| Server and client services | `src/Server`, `src/Client` | Skeletons with owners and TODOs |
-| Agent roster | `.claude/agents/` | 9 agents |
-| Asset prompts for all 40 critters | `assets/jobs/` | Generated |
-
-## Run the tests
-
+## Checks
 ```bash
 lune run tests/run.luau
 ```
+Expected: `649 passed, 0 failed`. Format, lint and type check commands are in `CLAUDE.md`.
 
-Expected: `54 passed, 0 failed`.
-
-## Layout
-
-```
-src/Shared/     pure logic + contracts (ReplicatedStorage.Shared)
-src/Server/     services (ServerScriptService.Server)
-src/Client/     controllers + UI (StarterPlayerScripts.Client)
-tests/          Lune tests
-tools/assets/   prompt builder + generation script
-assets/         jobs, raw (ignored), clean, ui, audio
-docs/           design, contracts, setup, agents, style, decisions
-.claude/agents/ subagent definitions
-```
-# raid-night
+## Tools
+Installed through Rokit from `rokit.toml`: Rojo, StyLua, selene, Lune. `luau-analyze` comes from
+the Luau release. Studio connects through its built-in MCP server (`.mcp.json`) and the Rojo plugin.

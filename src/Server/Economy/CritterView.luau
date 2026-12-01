@@ -3,7 +3,7 @@
 	CritterView (owner: economy agent): builds the world model for one critter.
 
 	The real-critter seam (P2.4). A species with imported ids in Shared/Data/CritterModels (mirrored
-	from assets/clean/<id>/ids.json) is drawn from its real model once `prefetch` has loaded it;
+	from Shared/Data/CritterModels) is drawn from its real model once `prefetch` has loaded it;
 	every other species, and any species whose load failed or is still running, is drawn as the
 	procedural placeholder (a palette-colored shape sized by tier with a neon glow part on top).
 	Tier glow and particles, the four mutation effects and the name tag are then added the same

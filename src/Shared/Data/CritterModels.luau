@@ -1,11 +1,9 @@
 --!strict
 --[[
-	CritterModels (owner: economy agent): species id -> imported Roblox asset ids.
+	CritterModels: species id -> imported Roblox asset ids.
 
-	Source of truth: `assets/clean/<id>/ids.json`, written by the assets agent at Stage 5 of
-	docs/asset-pipeline.md. This table mirrors those files so the game can read them at runtime;
-	`CritterModels.spec` fails if the two ever disagree. To add a real critter, add its ids.json
-	AND the matching entry here (same numbers). No other code change: a species with an entry is
+	This table is the source of truth for critter asset ids. Add an entry only for an asset
+	marked "approved" in assets/LEDGER.md. No other code change: a species with an entry is
 	drawn from its model, every other species keeps the procedural placeholder
 	(Shared/CritterVisuals.source, Server/Economy/CritterView).
 
@@ -16,7 +14,7 @@
 	  icon       2D icon for UI (shop, inventory, raid log)
 	  animation  the happy den idle, played looped on the model's Animator
 
-	Empty tonight (D-057: no art credits yet), so every critter draws as its placeholder.
+	Empty for now, so every critter draws as its placeholder.
 	Keys are species ids from Data/Critters.luau and are permanent like them.
 ]]
 

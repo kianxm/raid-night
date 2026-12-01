@@ -11,8 +11,7 @@ local L = Plots.Layout
 local B = WorldKit.Budget
 local MAX_LEVEL = Config.Economy.maxDenLevel
 
--- assets/kit/manifest.json on agent/assets/P2.2 (PR #122), copied by hand: every id must be a
--- kit piece so the manifest maps 1:1.
+-- The core kit piece ids: every one must stay a kit piece.
 local MANIFEST = {
 	"barrel",
 	"bench",

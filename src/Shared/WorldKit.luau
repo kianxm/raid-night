@@ -8,7 +8,7 @@
 	  1. a template named after the piece in ServerStorage.WorldKit (a Studio import), else
 	  2. the piece's assetId below, loaded once at server start, else
 	  3. today's procedural greybox placeholder.
-	So the P2.2 art drops in by filling an assetId (or a ServerStorage template) with no code
+	So real art drops in by filling an assetId (or a ServerStorage template) with no code
 	change. Ids are 0 until the kit is imported (D-057: no art credits tonight).
 
 	Roles:
@@ -49,10 +49,10 @@ local function piece(role: Role, parts: number, artParts: number, keepAnchor: bo
 	return { assetId = 0, role = role, parts = parts, artParts = artParts, keepAnchor = keepAnchor }
 end
 
--- Piece ids match the asset manifest (assets/kit/manifest.json, P2.2) one to one; ids below
--- the "seam only" line are extra pieces the manifest does not list yet (greybox until it does).
+-- Piece ids are permanent; approved assets are tracked in assets/LEDGER.md. Ids below
+-- the "seam only" line are extra pieces that stay greybox.
 WorldKit.Pieces = table.freeze({
-	-- In the P2.2 manifest
+	-- Core pieces
 	den_base = piece("Anchor", 1, 4), -- the den floor
 	pad = piece("Anchor", 1, 1),
 	vault_door = piece("Decor", 2, 4),
