@@ -20,6 +20,8 @@ local function has(list: { string }, name: string): boolean
 	return table.find(list, name) ~= nil
 end
 
+local ID_FIELDS = { "model", "mesh", "texture", "icon", "animation", "yaw" }
+
 local tests = {}
 
 -- Body source (the real-model seam) -------------------------------------------------------------
@@ -57,7 +59,11 @@ tests["CritterModels keys are catalog species and ids are positive whole numbers
 		expect.truthy(CritterCatalog.get(speciesId) ~= nil, `{speciesId} is a catalog species`)
 		for key, value in ids :: any do
 			expect.truthy(table.find(ID_FIELDS, key) ~= nil, `{speciesId}: unknown field {key}`)
-			expect.truthy(type(value) == "number" and value > 0 and value == math.floor(value), `{speciesId}.{key}`)
+			if key == "yaw" then
+				expect.truthy(type(value) == "number" and value == value and math.abs(value) < 360, `{speciesId}.yaw`)
+			else
+				expect.truthy(type(value) == "number" and value > 0 and value == math.floor(value), `{speciesId}.{key}`)
+			end
 		end
 		expect.truthy(CritterVisuals.source(ids) ~= "placeholder", `{speciesId} has a model or mesh id`)
 	end
@@ -207,6 +213,42 @@ tests["a real model is scaled to its tier height; unusable heights are left alon
 	for _, bad in { 0, -1, 0 / 0, math.huge } do
 		expect.eq(CritterVisuals.fitScale(bad, "Rare"), 1, `height {bad}`)
 	end
+end
+
+tests["the mesh fit factor is a positive number (0 would turn every mesh into a placeholder)"] = function()
+	expect.truthy(type(Config.CritterMesh.fitFactor) == "number" and Config.CritterMesh.fitFactor > 0, "fitFactor")
+	-- widest mesh (2.4 studs at factor 1) must leave >= 1 stud to the next pad (6 apart)
+	expect.truthy(Config.CritterMesh.fitFactor <= 2.2 and 6 - 2.4 * Config.CritterMesh.fitFactor >= 1, "fitFactor gap")
+	local cm = Config.CritterMesh
+	expect.truthy(
+		cm.fillLightBrightness > 0 and cm.fillLightRange > 0 and cm.fillLightHeight >= 0,
+		"fill light numbers"
+	)
+	expect.truthy(string.match(cm.fillLightColor, "^#%x%x%x%x%x%x$") ~= nil, "fill light colour")
+end
+
+tests["a generated mesh is fitted by its largest dimension to the tier's placeholder size"] = function()
+	local scale = CritterVisuals.fitMeshScale(3, 2.84, 2.25, "Common")
+	expect.near(scale * 3, 1.8 * Config.CritterMesh.fitFactor, 1e-9, "pilot mouse fits 1.8")
+	expect.near(
+		CritterVisuals.fitMeshScale(1, 4, 2, "Uncommon") * 4,
+		2.4 * Config.CritterMesh.fitFactor,
+		1e-9,
+		"tall one"
+	)
+	for _, bad in { { 0, 1, 1 }, { 1, -1, 1 }, { 1, 1, 0 / 0 }, { math.huge, 1, 1 } } do
+		expect.eq(CritterVisuals.fitMeshScale(bad[1], bad[2], bad[3], "Rare"), 1, "unusable size")
+	end
+end
+
+tests["yaw degrees become radians; missing or broken yaw is 0"] = function()
+	expect.near(CritterVisuals.yawRadians({ yaw = 90 }), math.pi / 2, 1e-12, "90")
+	expect.near(CritterVisuals.yawRadians({ yaw = -180 }), -math.pi, 1e-12, "-180")
+	expect.eq(CritterVisuals.yawRadians(nil), 0, "nil ids")
+	expect.eq(CritterVisuals.yawRadians({}), 0, "no yaw")
+	expect.eq(CritterVisuals.yawRadians({ yaw = 0 / 0 }), 0, "nan")
+	expect.eq(CritterVisuals.yawRadians({ yaw = math.huge }), 0, "inf")
+	expect.eq(CritterVisuals.yawRadians({ yaw = -math.huge }), 0, "-inf")
 end
 
 -- Idle --------------------------------------------------------------------------------------------

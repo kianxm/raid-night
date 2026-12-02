@@ -31,9 +31,27 @@ local SPECS: { { name: string, load: () -> { [string]: () -> () } } } = {
 		end,
 	},
 	{
+		name = "GearSwitchesSource",
+		load = function()
+			return require("./specs/GearSwitchesSource.spec")
+		end,
+	},
+	{
 		name = "GearMath",
 		load = function()
 			return require("./specs/GearMath.spec")
+		end,
+	},
+	{
+		name = "LabelMath",
+		load = function()
+			return require("./specs/LabelMath.spec")
+		end,
+	},
+	{
+		name = "ReportMath",
+		load = function()
+			return require("./specs/ReportMath.spec")
 		end,
 	},
 	{
@@ -85,9 +103,21 @@ local SPECS: { { name: string, load: () -> { [string]: () -> () } } } = {
 		end,
 	},
 	{
+		name = "StealMath",
+		load = function()
+			return require("./specs/StealMath.spec")
+		end,
+	},
+	{
 		name = "HudLayout",
 		load = function()
 			return require("./specs/HudLayout.spec")
+		end,
+	},
+	{
+		name = "MoveWatch",
+		load = function()
+			return require("./specs/MoveWatch.spec")
 		end,
 	},
 	{
@@ -142,6 +172,30 @@ local SPECS: { { name: string, load: () -> { [string]: () -> () } } } = {
 		name = "NotificationRules",
 		load = function()
 			return require("./specs/NotificationRules.spec")
+		end,
+	},
+	{
+		name = "NotificationSource",
+		load = function()
+			return require("./specs/NotificationSource.spec")
+		end,
+	},
+	{
+		name = "EventMath",
+		load = function()
+			return require("./specs/EventMath.spec")
+		end,
+	},
+	{
+		name = "RebirthMath",
+		load = function()
+			return require("./specs/RebirthMath.spec")
+		end,
+	},
+	{
+		name = "PanelMath",
+		load = function()
+			return require("./specs/PanelMath.spec")
 		end,
 	},
 	{
@@ -208,6 +262,30 @@ local SPECS: { { name: string, load: () -> { [string]: () -> () } } } = {
 		name = "EscrowServiceSource",
 		load = function()
 			return require("./specs/EscrowServiceSource.spec")
+		end,
+	},
+	{
+		name = "Events",
+		load = function()
+			return require("./specs/Events.spec")
+		end,
+	},
+	{
+		name = "EventServiceSource",
+		load = function()
+			return require("./specs/EventServiceSource.spec")
+		end,
+	},
+	{
+		name = "FlagServiceSource",
+		load = function()
+			return require("./specs/FlagServiceSource.spec")
+		end,
+	},
+	{
+		name = "FlagRules",
+		load = function()
+			return require("./specs/FlagRules.spec")
 		end,
 	},
 	{

@@ -169,10 +169,10 @@ tests["IncomeService prices eggs with the player's onboarding status and ends th
 	expect.truthy(string.find(buy, "}, onboarding)", 1, true), "buyEgg gets the same status")
 	local stepAt = string.find(buy, 'onboard(player, "buyEgg")', 1, true) :: number
 	expect.truthy(stepAt, "the buyEgg step is reported")
-	for _, later in { "AnalyticsService.", "push(player)" } do
-		local at = string.find(buy, later, 1, true) :: number
-		expect.truthy(at and stepAt < at, `the step is completed before {later}`)
-	end
+	local guardAt = string.find(buy, "pcall(function()", 1, true) :: number
+	expect.truthy(guardAt and guardAt < stepAt, "the step runs inside the purchase's pcall (review 11 nit 8)")
+	local analyticsAt = string.find(buy, "AnalyticsService.", 1, true) :: number
+	expect.truthy(analyticsAt and stepAt < analyticsAt, "the step is completed before analytics")
 	local station = source.functionBody(INCOME, "updateStation") :: string
 	expect.truthy(
 		string.find(station, "Economy.eggCost(profile, Profile.onboardingStatus(profile))", 1, true),
@@ -181,6 +181,76 @@ tests["IncomeService prices eggs with the player's onboarding status and ends th
 	-- Every egg price the server shows or charges goes through the onboarding-aware helpers.
 	expect.falsy(string.find(INCOME, "Economy.eggPrice(", 1, true), "no raw eggPrice")
 	expect.falsy(string.find(INCOME, "Economy.eggCost(profile)", 1, true), "no eggCost without a status")
+end
+
+-- The published price and the refusal reason (F04 fix round 1) -----------------------------------
+
+tests["DenState.eggPrice is what this player is charged: normal before Collect, discounted after"] = function()
+	local p = atBuyEgg()
+	p.glow = 1000
+	expect.eq(Economy.denState(p, nil, Profile.onboardingStatus(p)).eggPrice, DISCOUNT, "next step buyEgg")
+	local before = newPlayer()
+	before.glow = 1000
+	before.critters.free = {
+		uid = "free",
+		speciesId = "dusk_mouse",
+		mutation = "None",
+		placement = "Pad",
+		padIndex = 1,
+		acquiredAt = NOW,
+		untradeable = true,
+	}
+	local s = Profile.onboardingStatus(before)
+	expect.truthy(s.nextStepId ~= "buyEgg", "not yet at buyEgg")
+	expect.eq(Economy.denState(before, nil, s).eggPrice, NORMAL, "before Collect")
+	expect.eq(Economy.denState(before).eggPrice, NORMAL, "no status")
+end
+
+tests["DenState.eggPrice is 0 for the rescue egg"] = function()
+	local p = newPlayer()
+	p.glow = 0
+	expect.eq(Economy.denState(p, nil, Profile.onboardingStatus(p)).eggPrice, 0)
+end
+
+tests["eggRefusal says how much more Glow is needed, and nil when affordable or free"] = function()
+	local p = atBuyEgg()
+	local s = Profile.onboardingStatus(p)
+	p.glow = DISCOUNT - 7
+	expect.eq(Economy.eggRefusal(p, s), "Need 7 more Glow")
+	p.stored = 7
+	expect.eq(Economy.eggRefusal(p, s), "Collect first", "stored Glow covers the shortfall")
+	p.stored = 0
+	p.glow = DISCOUNT
+	expect.eq(Economy.eggRefusal(p, s), nil)
+	local fresh = newPlayer()
+	fresh.glow = 0
+	expect.eq(Economy.eggRefusal(fresh, Profile.onboardingStatus(fresh)), nil, "rescue egg is free")
+end
+
+tests["IncomeService publishes the egg price and sends the refusal reason"] = function()
+	local buy = source.functionBody(INCOME, "buyEgg") :: string
+	expect.truthy(string.find(buy, "Economy.eggRefusal(profile, onboarding)", 1, true), "reason computed")
+	expect.truthy(string.find(buy, "eggRefused:FireClient(player, reason)", 1, true), "reason pushed")
+	expect.truthy(string.find(INCOME, '"EggPrice"', 1, true), "attribute set")
+	expect.eq(Net.Pushes.EggRefused, "EggRefused")
+end
+
+tests["IncomeService den handlers push under pcall, and placing reports onboarding first"] = function()
+	for _, name in { "collect", "upgradeDen", "upgradeGear", "placeCritter" } do
+		local body = source.functionBody(INCOME, name) :: string
+		expect.truthy(body, `{name} exists`)
+		-- upgradeDen and upgradeGear put analytics and the push in one pcall closure (review 11 nit 4).
+		local closure = name == "upgradeDen" or name == "upgradeGear"
+		local guard = if closure then "pcall(function()" else "pcall(push, player)"
+		expect.truthy(string.find(body, guard, 1, true), `{name} guards its push`)
+		if not closure then
+			expect.falsy(string.find(body, "\tpush(player)", 1, true), `{name} has no bare push`)
+		end
+	end
+	local place = source.functionBody(INCOME, "placeCritter") :: string
+	local onboardAt = string.find(place, 'onboard(player, "place")', 1, true) :: number
+	local pushAt = string.find(place, "pcall(push, player)", 1, true) :: number
+	expect.truthy(onboardAt and pushAt and onboardAt < pushAt, "place step before the push")
 end
 
 return tests

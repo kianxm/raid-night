@@ -12,8 +12,8 @@
 	(Matchmaking.bandsToRead), cached per server for POOL_CACHE_SECONDS.
 
 	Raid locks: hash map `RaidLocks`, key = defender userId, TTL Config.Raid.lockTtlSeconds (longer
-	than a raid). Acquire and release are one UpdateAsync each (Matchmaking.lockAfterAcquire,
-	lockAfterRelease), so two servers can never both hold a defender. A lost release waits out the TTL.
+	than a raid, escrow wait included). Acquire and release are one UpdateAsync each
+	(Matchmaking.lockCheck, lockAfterRelease), so two servers can never both hold a defender. A lost release waits out the TTL.
 
 	Presence: hash map `Presence`, key = userId, value { jobId, placeId, at }, written on load and
 	every Config.Matchmaking.presenceRefreshSeconds, TTL Matchmaking.presenceTtlSeconds. Not removed on leave:
@@ -26,8 +26,9 @@
 
 	Remotes (ReplicatedStorage.Remotes):
 	  GetRaidTargets (RemoteFunction) () -> { Net.RaidTarget }. Net.Limits.GetRaidTargets, one call
-	    at a time per player. {} unless Config.Flags.raids and asyncRaids (D-002). Revenge rows
-	    first. Blocked both ways: the raider's reported list and each target's snapshot list.
+	    at a time per player. {} unless raids and asyncRaids, live (D-002). Revenge rows
+	    first. Blocked both ways: the raider's reported list and each target's snapshot list
+    (revenge rows ignore the target's list).
 	    Each answer (after the gates, even an empty one) tracks `raid_portal_opened`
 	    (Matchmaking.portalOpenedFields) through AnalyticsService, which also logs RaidFlow.Portal.
 	  ReportBlocked (RemoteEvent) ({ number }). Net.Limits.ReportBlocked; Matchmaking.cleanBlockList
@@ -38,7 +39,7 @@
 
 	Live revenge (P1.9). Never spends a token: it is spent only when a revenge raid starts.
 	  Ask     The token must be in the caller's own profile (Matchmaking.liveRevengeToken: unexpired,
-	          live pair limit not reached), Config.Flags.raids and asyncRaids on (via
+	          live pair limit not reached), raids and asyncRaids on (live, via
 	          Escrow.canStartTransfer "Live", isRevenge), and no block either way (session report,
 	          else the last snapshot's list; unreadable refuses). Raider in this server: land now.
 	          Else presence (Matchmaking.presenceRoute) -> TeleportService:TeleportAsync with
@@ -54,12 +55,18 @@
 	          the raid itself: Lockdown and the live loss rules apply unchanged.
 
 	Server API:
-	  acquireLock(defenderUserId, raiderUserId, raidId) -> (boolean, reason?)
-	      reasons "SwitchedOff" | "Invalid" | "Locked" | "Busy". Call it in StartRaid (P1.3).
-	  releaseLock(defenderUserId, raidId) -> boolean   on raid end
+	  acquireLock(defenderUserId, raiderUserId, raidId, isRevenge?) -> (boolean, reason?, carriedShield?)
+	      reasons "SwitchedOff" | "Invalid" | "Locked" | "Shielded" | "Busy". Call it in StartRaid
+	      (P1.3). "Shielded": the last async escape's shield, kept in the lock value, has not ended.
+	  peekLock(defenderUserId, raiderUserId, isRevenge?) -> "Locked" | "Shielded" | nil   read-only
+	      preview of acquireLock's refusal, asked before StartRaid's private checks
+	  refreshLock(defenderUserId, raiderUserId, raidId) -> boolean   fresh TTL when the escape starts
+	  releaseLock(defenderUserId, raidId, shieldUntil?) -> boolean   on raid end; shieldUntil stays
+	      in the value (TTL = shield remaining) so every server's StartRaid refuses the den
 	  noteRaided(defenderUserId, power, at, shieldUntil)  after an async debit, so the pool stops
 	      offering the shielded den (P1.3)
-	  getPresence(userId) -> { jobId: string, placeId: number, at: number }?   (P1.9)
+	  getPresence(userId) -> ({ jobId: string, placeId: number, at: number }?, ok: boolean)   (P1.9)
+	      ok = false: the read failed or was skipped; nil then means unknown, not offline
 	  getLiveRevenge(player) -> { raidId: string, targetUserId: number }?   the live revenge this
 	      player may use in this server now, re-verified; nil = none. Never spends the token.
 	Studio only: ServerStorage.MatchmakingTestHook, see the end of this file.
@@ -78,6 +85,7 @@ local Shared = ReplicatedStorage.Shared
 local Config = require(Shared.Config)
 local CritterCatalog = require(Shared.CritterCatalog)
 local Escrow = require(Shared.Escrow)
+local StudioFlags = require(script.Parent.Parent.StudioFlags)
 local Matchmaking = require(Shared.Matchmaking)
 local Net = require(Shared.Net)
 local Plots = require(Shared.Plots)
@@ -85,6 +93,9 @@ local Profile = require(Shared.Profile)
 local Types = require(Shared.Types)
 local DataService = require(script.Parent.DataService) :: any
 local DenWorldService = require(script.Parent.DenWorldService) :: any
+-- Set by RaidService (it requires this module, so no require back): charges the client's own leg,
+-- then runs a server teleport without counting it as the player's movement (MoveWatch).
+local serverMove: ((Player, () -> ()) -> ())? = nil
 local SnapshotService = require(script.Parent.SnapshotService)
 local AnalyticsService = require(script.Parent.AnalyticsService) -- requires no service: no cycle
 
@@ -263,7 +274,9 @@ end
 -- An online player is not an async target: drop them from the bands around their power.
 local function withdraw(userId: number, power: number)
 	local band = Matchmaking.powerBand(power)
-	for b = math.max(0, band - 1), band + 1 do
+	-- Two bands down: offline losses can move a den more than one band between its listing and its
+	-- load (review 08 nit 5); anything further is refused at StartRaid by presence.
+	for b = math.max(0, band - 2), band + 1 do
 		mapRemove(poolName(b), true, tostring(userId))
 		poolCache[b] = nil
 	end
@@ -378,8 +391,15 @@ local function computeTargets(userId: number): { RaidTarget }
 			table.insert(pool, entry)
 		end
 	end
+	-- The raider's own list: the session report, else their last snapshot's list. Unreadable fails
+	-- closed (no rows), like an unreadable target.
+	local session = SnapshotService.blockedBy(userId)
+	local own = Matchmaking.ownBlockList(session, if session == nil then SnapshotService.get(userId) else nil)
+	if own == nil then
+		return {}
+	end
 	local blocked: { [number]: boolean } = {}
-	for _, id in SnapshotService.blockedBy(userId) or {} do
+	for _, id in own do
 		blocked[id] = true
 	end
 	local rows: { RaidTarget } = {}
@@ -393,7 +413,7 @@ local function computeTargets(userId: number): { RaidTarget }
 		for _, pick in Matchmaking.selectTargets(profile, power, pool, blocked, os.time()) do
 			local snapshot = SnapshotService.get(pick.userId)
 			if snapshot then
-				if Matchmaking.snapshotBlocks(snapshot, userId) then
+				if not pick.isRevenge and Matchmaking.snapshotBlocks(snapshot, userId) then
 					blocked[pick.userId], refused = true, true
 				else
 					table.insert(rows, {
@@ -453,7 +473,7 @@ local function onGetRaidTargets(player: Player): { RaidTarget }
 	if not allow(player, "GetRaidTargets") or busy[player] then
 		return {}
 	end
-	if not (Config.Flags.raids and Config.Flags.asyncRaids) then
+	if not (StudioFlags.get("raids") and StudioFlags.asyncRaidsOn()) then
 		return {}
 	end
 	busy[player] = true
@@ -474,27 +494,68 @@ end
 function MatchmakingService.acquireLock(
 	defenderUserId: number,
 	raiderUserId: number,
-	raidId: string
-): (boolean, string?)
-	if not Config.Flags.raids then
+	raidId: string,
+	isRevenge: boolean?
+): (boolean, string?, number?)
+	if not StudioFlags.get("raids") then
 		return false, "SwitchedOff"
 	end
 	if type(raidId) ~= "string" or raidId == "" or defenderUserId == raiderUserId then
 		return false, "Invalid"
 	end
+	local refusal: string? = nil
 	local ok, lock = mapUpdate("RaidLocks", false, tostring(defenderUserId), function(current: any): any
-		return Matchmaking.lockAfterAcquire(current, raiderUserId, raidId)
+		local new, why = Matchmaking.lockCheck(current, raiderUserId, raidId, isRevenge, os.time())
+		refusal = why -- the last attempt's, if UpdateAsync retried
+		return new
 	end, Config.Raid.lockTtlSeconds, false)
 	if not ok then
 		return false, "Busy"
 	end
-	return lock ~= nil, if lock == nil then "Locked" else nil
+	-- Third value: the shield the lock carries (a revenge takes over the den's), for the release TTL.
+	return lock ~= nil,
+		if lock == nil then refusal or "Locked" else nil,
+		if lock ~= nil and type(lock.shieldUntil) == "number" then lock.shieldUntil else nil
 end
 
-function MatchmakingService.releaseLock(defenderUserId: number, raidId: string): boolean
+-- Would the defender's raid lock refuse a raid by this raider now? "Locked" | "Shielded" | nil.
+-- A read, not a write: StartRaid asks it BEFORE the private checks so these public answers never
+-- imply the owner is offline. acquireLock stays the atomic check. nil on an unreadable lock too.
+function MatchmakingService.peekLock(defenderUserId: number, raiderUserId: number, isRevenge: boolean?): string?
+	local where = storage()
+	local value: any = nil
+	if where == "Memory" then
+		local item = liveItem(memMap("RaidLocks"), tostring(defenderUserId))
+		value = item and item.value
+	elseif where ~= nil then
+		local readOk, result = call("RaidLocks get", false, function(): any
+			return realMap("RaidLocks", false):GetAsync(tostring(defenderUserId))
+		end)
+		if not readOk then
+			return nil
+		end
+		value = result
+	else
+		return nil
+	end
+	local lock, why = Matchmaking.lockCheck(value, raiderUserId, "peek", isRevenge, os.time())
+	return if lock == nil then why else nil
+end
+
+-- Gives this raid's own lock a fresh Config.Raid.lockTtlSeconds (same raider and raid: the
+-- "ours" path of acquireLock). AsyncRaid calls it when the escape starts, so the escrow wait
+-- cannot outlive the lock.
+function MatchmakingService.refreshLock(defenderUserId: number, raiderUserId: number, raidId: string): boolean
+	return (MatchmakingService.acquireLock(defenderUserId, raiderUserId, raidId, true))
+end
+
+-- Releases this raid's lock. `shieldUntil` (an async escape's new shield) stays in the released
+-- value for its whole remaining time, so every server's StartRaid refuses the den as Shielded.
+function MatchmakingService.releaseLock(defenderUserId: number, raidId: string, shieldUntil: number?): boolean
+	local ttl = Matchmaking.releaseTtl(shieldUntil, os.time(), RELEASED_TTL_SECONDS)
 	local ok = mapUpdate("RaidLocks", false, tostring(defenderUserId), function(current: any): any
-		return Matchmaking.lockAfterRelease(current, raidId)
-	end, RELEASED_TTL_SECONDS, true)
+		return Matchmaking.lockAfterRelease(current, raidId, shieldUntil)
+	end, ttl, true)
 	return ok
 end
 
@@ -520,22 +581,30 @@ local function writePresence(userId: number)
 	end
 end
 
-function MatchmakingService.getPresence(userId: number): Presence?
+-- (row, ok). ok is false when the read failed or was skipped (backoff, no storage decided yet):
+-- the row is then nil and means "unknown", not "offline". Callers that must not act on a guess
+-- (AsyncRaid.startRaid) fail closed on ok = false; `ok = true, nil` is a real "no row".
+function MatchmakingService.getPresence(userId: number): (Presence?, boolean)
 	local where = storage()
 	local value: any = nil
 	if where == "Memory" then
 		local item = liveItem(memMap("Presence"), tostring(userId))
 		value = item and item.value
 	elseif where ~= nil then
-		local _, result = call("Presence get", false, function(): any
+		local readOk, result = call("Presence get", false, function(): any
 			return realMap("Presence", false):GetAsync(tostring(userId))
 		end)
+		if not readOk then
+			return nil, false
+		end
 		value = result
+	else
+		return nil, false
 	end
 	if type(value) == "table" and type(value.jobId) == "string" and type(value.placeId) == "number" then
-		return value
+		return value, true
 	end
-	return nil
+	return nil, true
 end
 
 -- Live revenge (P1.9) ------------------------------------------------------------------------------
@@ -571,8 +640,8 @@ end
 -- teleport data) and no block either way. Returns the token, or nil and a reason.
 local function check(player: Player, raidId: any, skipAsyncGate: boolean, mayYield: boolean): (RevengeToken?, string?)
 	local flags: Escrow.KillSwitches = if skipAsyncGate
-		then { raids = Config.Flags.raids, asyncRaids = true }
-		else Config.Flags
+		then { raids = StudioFlags.get("raids"), asyncRaids = true }
+		else StudioFlags.killSwitches()
 	if not Escrow.canStartTransfer(flags, "Live", true) then
 		return nil, "SwitchedOff"
 	end
@@ -586,15 +655,15 @@ local function check(player: Player, raidId: any, skipAsyncGate: boolean, mayYie
 	end
 	local target = token.targetUserId
 	local mine = listBlocks(player.UserId, target, mayYield)
-	local theirs = listBlocks(target, player.UserId, mayYield)
-	if mine == nil or theirs == nil then
+	-- The target's own list is ignored: the original raider cannot cancel a revenge by blocking.
+	if mine == nil then
 		return nil, "Busy"
 	end
 	profile = DataService.getProfile(player.UserId) -- re-read after a yield
 	if profile == nil then
 		return nil, "Busy"
 	end
-	local blocked = if mine or theirs then { [target] = true } else {}
+	local blocked = Matchmaking.revengeBlockSet(target, mine)
 	return Matchmaking.liveRevengeToken(profile, raidId, blocked, os.time())
 end
 
@@ -611,9 +680,20 @@ local function land(player: Player, token: RevengeToken): Status
 	local x, z = Matchmaking.revengeLanding(plot)
 	local cx, cz = Plots.center(plot)
 	local y = DenWorldService.getSpawnCFrame(plot).Position.Y
-	character:PivotTo(CFrame.lookAt(Vector3.new(x, y, z), Vector3.new(cx, y, cz)))
+	local landing = CFrame.lookAt(Vector3.new(x, y, z), Vector3.new(cx, y, cz))
+	if serverMove then
+		serverMove(player, function()
+			character:PivotTo(landing)
+		end)
+	else
+		character:PivotTo(landing)
+	end
 	active[player] = { raidId = token.raidId, targetUserId = token.targetUserId }
 	return { state = "Arrived", revengeRaidId = token.raidId, targetUserId = token.targetUserId }
+end
+
+function MatchmakingService.setServerMove(fn: (Player, () -> ()) -> ())
+	serverMove = fn
 end
 
 local function join(player: Player, raidId: any, skipAsyncGate: boolean): Status
@@ -727,7 +807,7 @@ end
 	  hook:Invoke("seed")     two test dens: -1000101 near your power, and -1000102 far above it
 	                          with a revenge token on YOUR profile (memory only)
 	  hook:Invoke("targets")  what GetRaidTargets computes for you (skips only the asyncRaids gate)
-	  hook:Invoke("block", "raider" | "defender")  you block -1000101, or it blocks you
+	  hook:Invoke("block", "raider" | "defender" | "own")  you block -1000101, or it blocks you, or only your own snapshot lists it (no session report)
 	  hook:Invoke("unblock")
 	  hook:Invoke("lock")     acquire/contend/release a lock on -1000101
 	  hook:Invoke("presence") your presence row
@@ -817,6 +897,12 @@ local function hook(command: string, arg: any): string
 		return `{#rows} target(s): ` .. table.concat(rows, " | ")
 	elseif command == "block" or command == "unblock" then
 		local den = seeded[TEST_TARGET]
+		if arg == "own" then
+			-- No session report; the caller's own snapshot lists the target (the F19 fallback).
+			SnapshotService.clearBlockedTest(player.UserId)
+			SnapshotService.saveOwnBlockedTest(me, { TEST_TARGET })
+			return `{command} own done`
+		end
 		SnapshotService.setBlocked(player.UserId, if arg == "raider" then { TEST_TARGET } else {})
 		if den then
 			SnapshotService.saveTest(den, if arg == "defender" then { player.UserId } else {})

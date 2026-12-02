@@ -26,3 +26,18 @@ sourcemap.json
 
 # Local Claude Code settings
 .claude/settings.local.json
+
+# Overnight runner
+logs/
+STOP
+.overnight-done
+
+# Downloaded CC0 kits (re-fetch with tools/fetch-kit.sh)
+assets/kits/
+
+# Evidence screenshots stay local; only the evidence notes are committed (owner, 2026-12-01)
+evidence/**/*.jpg
+evidence/**/*.jpeg
+evidence/**/*.png
+evidence/**/*.gif
+evidence/**/*.webp

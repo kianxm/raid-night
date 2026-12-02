@@ -262,6 +262,49 @@ tests["an async debit takes its share of what is stored at the debit, not the sn
 	expect.truthy(poor.stored >= 0, "never more than is stored")
 end
 
+tests["an async debit on a shielded den takes nothing; a revenge one still takes"] = function()
+	local raider, defender, record = setup("Async")
+	local shield = NOW + 3600
+	defender.shieldUntil = shield
+	runAll(raider, defender, record)
+	expect.truthy(defender.critters["fox"], "the fox stays")
+	expect.eq(defender.stored, 1000, "no Glow taken")
+	expect.eq(raider.glow, 0, "nothing credited")
+	expect.eq(raider.critters["fox"], nil, "no phantom critter")
+	expect.eq(record.state, "Committed", "the record still finishes")
+	expect.eq(defender.shieldUntil, shield, "the shield is not extended")
+	expect.eq(defender.revengeTokens["raid-1"], nil, "no revenge token")
+	expect.eq(defender.lossesToday, 0, "no loss counted")
+	expect.eq(#defender.raidLog, 0, "no log entry")
+	expect.eq(RaidRules.pairCount(defender, raider.userId, NOW), 0, "no pair slot used")
+	expect.eq(RaidRules.pairCount(raider, defender.userId, NOW), 0, "none on the raider either")
+	-- Revenge ignores the shield.
+	local rRaider, rDefender, revenge = setup("Async")
+	revenge.isRevenge = true
+	rDefender.shieldUntil = shield
+	runAll(rRaider, rDefender, revenge)
+	expect.eq(rDefender.critters["fox"], nil, "revenge takes the fox")
+	expect.truthy(rRaider.critters["fox"], "revenge credits it")
+	-- Once the shield has passed a normal raid takes again.
+	local lRaider, lDefender, late = setup("Async")
+	lDefender.shieldUntil = NOW
+	runAll(lRaider, lDefender, late)
+	expect.eq(lDefender.critters["fox"], nil, "an expired shield protects nothing")
+end
+
+tests["an async debit on a shielded den is idempotent"] = function()
+	local _, defender, record = setup("Async")
+	defender.shieldUntil = NOW + 3600
+	local first = Escrow.debitDefender(defender, record, NOW)
+	-- The shield ending between the two calls must not change the first answer.
+	local second = Escrow.debitDefender(defender, record, NOW + 7200)
+	expect.eq(first, second, "same applied transfer")
+	expect.eq(second.glow, 0)
+	expect.eq(second.critter, nil)
+	expect.eq(defender.stored, 1000)
+	expect.truthy(defender.critters["fox"])
+end
+
 -- Grab-time base on the record (decision D-034) ---------------------------------------------------
 
 tests["create takes a grab-time base only on a Live record, and only a finite number >= 0"] = function()
@@ -509,6 +552,66 @@ tests["recover leaves a Pending record alone while its defender is away"] = func
 	Escrow.recover(record.raidId, store, NOW, raiderOnly)
 	expect.eq(records[record.raidId].state, "Pending", "not voided without the defender's profile")
 	expect.truthy(defender.critters["fox"])
+end
+
+-- A Live record Pending while its defender is gone, whose saved profile already holds the debit.
+local function absentDefenderStore(raider, defender, record, saved: { debit: Types.AppliedTransfer?, held: boolean })
+	local store, records = memoryStore(raider, defender, record)
+	local reads = 0
+	store.readAbsentDebit = function(r)
+		reads += 1
+		assert(r.raidId == record.raidId)
+		if saved.held then
+			return nil
+		end
+		return saved.debit
+	end
+	return store, records, function()
+		return reads
+	end
+end
+
+tests["the defender never loads again after a saved debit; the raider is credited"] = function()
+	local raider, defender, record = setup()
+	local debit = Escrow.debitDefender(defender, record, NOW) -- saved by the defender's final save
+	local store, records = absentDefenderStore(raider, defender, record, { debit = debit, held = false })
+	local function raiderOnly(userId: number): boolean
+		return userId == raider.userId
+	end
+	local result = Escrow.recover(record.raidId, store, NOW + 5, raiderOnly)
+	expect.eq(result and result.state, "Committed", "finished with the defender away")
+	expect.eq(records[record.raidId].state, "Committed")
+	expect.truthy(raider.critters["fox"], "raider has the fox")
+	expect.eq(raider.glow, 250, "raider wallet")
+	expect.eq(defender.critters["fox"], nil, "defender lost it once")
+end
+
+tests["a wake-up received twice credits once"] = function()
+	local raider, defender, record = setup()
+	local debit = Escrow.debitDefender(defender, record, NOW)
+	local store = absentDefenderStore(raider, defender, record, { debit = debit, held = false })
+	local function raiderOnly(userId: number): boolean
+		return userId == raider.userId
+	end
+	Escrow.recover(record.raidId, store, NOW + 5, raiderOnly)
+	local after = Escrow.recover(record.raidId, store, NOW + 9, raiderOnly)
+	expect.eq(after and after.state, "Committed")
+	expect.eq(raider.glow, 250, "credited once")
+	expect.eq(raider.critters["fox"].speciesId, "crescent_fox")
+end
+
+tests["an absent defender with no saved entry, or a held profile, is never voided"] = function()
+	for _, held in { false, true } do
+		local raider, defender, record = setup()
+		local store, records = absentDefenderStore(raider, defender, record, { debit = nil, held = held })
+		local function raiderOnly(userId: number): boolean
+			return userId == raider.userId
+		end
+		Escrow.recover(record.raidId, store, NOW, raiderOnly)
+		expect.eq(records[record.raidId].state, "Pending", "left as is")
+		expect.truthy(defender.critters["fox"], "nothing moved")
+		expect.eq(raider.glow, 0, "nothing credited")
+	end
 end
 
 -- Async records (P1.1): never voided; recover delivers the debit from any server -------------

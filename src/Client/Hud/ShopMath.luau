@@ -67,6 +67,23 @@ function ShopMath.gear(level: number, glow: number, cost: number?, maxed: boolea
 	return { label = if level <= 0 then "buy" else "upgrade", cost = cost, missing = 0, enabled = true }
 end
 
+export type Wait = { unit: "sec" | "min" | "hr", n: number }
+
+-- How long until `missing` more Glow at `rate` Glow/s, rounded up to a plain unit. nil when the
+-- rate is zero or nothing is missing (no honest wait to show).
+function ShopMath.wait(missing: number, rate: number): Wait?
+	if missing <= 0 or rate <= 0 then
+		return nil
+	end
+	local sec = math.ceil(missing / rate)
+	if sec < 60 then
+		return { unit = "sec", n = sec }
+	elseif sec < 3600 then
+		return { unit = "min", n = math.ceil(sec / 60) }
+	end
+	return { unit = "hr", n = math.ceil(sec / 3600) }
+end
+
 export type Lantern = { name: string, boosted: boolean }
 
 -- Reads a Lantern Night announcement. Boost is claimed only on a literal `true`.

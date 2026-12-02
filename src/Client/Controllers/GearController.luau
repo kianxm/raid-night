@@ -12,6 +12,7 @@
 local Players = game:GetService("Players")
 local ReplicatedStorage = game:GetService("ReplicatedStorage")
 local RunService = game:GetService("RunService")
+local ContextActionService = game:GetService("ContextActionService")
 
 local Shared = ReplicatedStorage:WaitForChild("Shared")
 local Net = require(Shared:WaitForChild("Net")) :: any
@@ -22,17 +23,22 @@ local Hud = Client:WaitForChild("Hud")
 local Raid = Client:WaitForChild("Raid")
 local Strings = require(Hud:WaitForChild("Strings"))
 local GearMath = require(Hud:WaitForChild("GearMath"))
+local HudLayout = require(Hud:WaitForChild("HudLayout"))
 local Request = require(Client:WaitForChild("Request"))
 local MenuController = require(script.Parent:WaitForChild("MenuController")) :: any
 local Ui = require(Raid:WaitForChild("Ui"))
 local Toast = require(Raid:WaitForChild("Toast"))
 local GearFx = require(Raid:WaitForChild("GearFx"))
 local RaidApi = require(Raid:WaitForChild("RaidApi"))
+local PadNav = require(Client:WaitForChild("Ui"):WaitForChild("PadNav"))
 
 local COLOR = Ui.COLOR
 local FETCH_GAP = 2.5 -- GetGear allows 5 per 10 s
 local LEFT_CLEAR = 190 -- thumbstick
-local RIGHT_CLEAR = 150 -- action column (130) + margins
+-- Px kept clear on the right: the action column (HudLayout: 0.22 W, 150 to 220, plus its margin) and a gap.
+local function rightClear(width: number): number
+	return HudLayout.COLUMN_MARGIN + math.clamp(math.floor(0.22 * width), 150, 220) + 8
+end
 local AIM_RANGE = 300
 
 local GearController = {}
@@ -74,15 +80,27 @@ end
 local function relayout()
 	local shown = GearMath.visible(slots)
 	local width = gui.AbsoluteSize.X
-	local size = GearMath.slotSize(width, #shown + 1, LEFT_CLEAR, RIGHT_CLEAR)
+	local size = GearMath.slotSize(width, #shown + 1, LEFT_CLEAR, rightClear(width))
 	for _, entry in buttons do
 		entry.button:Destroy()
 	end
 	table.clear(buttons)
+	bar.Position = UDim2.new(1, -rightClear(width), 1, -12)
 	bar.Visible = #shown > 0 and not menuOpen
 	for i, slot in shown do
 		local b = Ui.button(bar, slot.id, nameOf(slot.id), ACCENT[slot.id] or COLOR.go, UDim2.fromOffset(size, size))
 		b.LayoutOrder = i
+		if PadNav.isPad() then
+			local glyph = HudLayout.PAD.gearGlyph[i]
+			if glyph then
+				Ui.theme.keyBadge(b, glyph, true)
+			end
+		else
+			local key = HudLayout.KEYS.gear[slot.id]
+			if key then
+				Ui.theme.keyBadge(b, key)
+			end
+		end
 		local title = b:FindFirstChild("Title") :: TextLabel
 		title.Position = UDim2.fromOffset(2, size - 24)
 		title.Size = UDim2.new(1, -4, 0, 18)
@@ -225,7 +243,7 @@ function GearController.start()
 	bar.Name = "Bar"
 	bar.BackgroundTransparency = 1
 	bar.AnchorPoint = Vector2.new(1, 1)
-	bar.Position = UDim2.new(1, -RIGHT_CLEAR, 1, -12)
+	bar.Position = UDim2.new(1, -rightClear(gui.AbsoluteSize.X), 1, -12)
 	bar.Size = UDim2.fromOffset(0, 0)
 	bar.AutomaticSize = Enum.AutomaticSize.XY
 	bar.Visible = false
@@ -255,12 +273,40 @@ function GearController.start()
 	pickChip.Size = UDim2.fromOffset(220, 30)
 	pickChip.Visible = false
 
+	-- PC: a fixed key per gear. Gamepad: D-pad Up / Right / Down, R2, L2 use owned slots 1-5 in bar order.
+	-- Both only ask: GearController.use sends UseGear and the server decides.
+	local function useIf(id: string?)
+		if id and buttons[id] and not menuOpen then
+			GearController.use(id)
+		end
+	end
+	if Ui.theme.keyboardEnabled() and not Ui.theme.touchEnabled() then
+		for id, key in HudLayout.KEYS.gear do
+			ContextActionService:BindAction("RaidNight_Gear_" .. id, function(_, state)
+				if state == Enum.UserInputState.Begin then
+					useIf(id)
+				end
+				return Enum.ContextActionResult.Pass
+			end, false, Enum.KeyCode[key])
+		end
+	end
+	for i, padKey in HudLayout.PAD.gear do
+		ContextActionService:BindAction("RaidNight_PadGear" .. i, function(_, state)
+			if state == Enum.UserInputState.Begin and not PadNav.anyOpen() then
+				local slot = GearMath.visible(slots)[i]
+				useIf(if slot then slot.id else nil)
+			end
+			return Enum.ContextActionResult.Pass
+		end, false, Enum.KeyCode[padKey])
+	end
+
 	buildInfo()
 	MenuController.onChanged(function(open)
 		menuOpen = open
 		relayout()
 	end)
 	gui:GetPropertyChangedSignal("AbsoluteSize"):Connect(relayout)
+	PadNav.onInputKind(relayout)
 
 	-- Cooldown shade, seconds and charges follow the server clock; ~10 updates a second.
 	local accumulator = 0

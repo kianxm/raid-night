@@ -109,9 +109,9 @@ function GearRules.cooldownSeconds(gearId: GearId, level: number): number
 	return GearRules.value(gearId, "cooldownSeconds", level)
 end
 
--- Uses per async raid (0 for live-only gear).
+-- Uses per async raid: 0 for live-only gear and for an item not owned (level below 1).
 function GearRules.asyncCharges(gearId: GearId, level: number): number
-	if LIVE_ONLY[gearId] then
+	if LIVE_ONLY[gearId] or not finite(level) or level < 1 then
 		return 0
 	end
 	return math.floor(GearRules.value(gearId, "asyncCharges", level))

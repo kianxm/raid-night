@@ -18,11 +18,22 @@ export type DenState = {
 	ratePerSecond: number,
 	denLevel: number,
 	rebirths: number,
+	-- True when the player may rebirth now by the pure rules (Economy.canRebirth: max den level and
+	-- a critter of Config.Economy.rebirthMinTier or better). A critter being carried can still
+	-- refuse the request. Show the Rebirth button only while true.
+	canRebirth: boolean,
+	-- The Glow multiplier after the next rebirth (Economy.rebirthMultiplier(rebirths + 1)), for the
+	-- confirm card; the current one is 1 + rebirths * Config.Income.rebirthMultiplierStep.
+	nextRebirthMultiplier: number,
 	shieldUntil: number,
 	-- Vault slots the player can fill now (P2.8c): saved slots (1 + rebirths) plus the vault slot
 	-- pass's while its perk is active (Economy.vaultCapacity). Critters already in the Vault stay
 	-- when it drops, so the Vault can hold more than this.
 	vaultSlots: number,
+	-- What the next Buy Egg costs this player right now, server-computed (Economy.eggCost): 0 = the
+	-- free rescue egg, the onboarding price while that discount applies, else the den-level price.
+	-- The client shows this and never works a price out itself.
+	eggPrice: number,
 	critters: { Types.Critter },
 }
 
@@ -87,6 +98,13 @@ export type RaidStart = {
 	gatePosition: any, -- Vector3: world position of the pocket den's escape gate
 	critters: { PocketCritter }, -- the pocket den's stealable critters, by padIndex
 	isRevenge: boolean,
+}
+
+-- StartRaid's answer when the server refuses a well-formed request. `reason` is one of
+-- "Shielded" | "OutOfBand" | "Locked" | "PairLimit" | "SwitchedOff" | "RevengeExpired" | "Busy" | "Unavailable"
+-- (RaidRules.publicRefusal; a block, a missing snapshot or presence all read "Unavailable").
+export type RaidRefusal = {
+	reason: string,
 }
 
 export type RaidEnd = {
@@ -170,6 +188,45 @@ export type GearEvent = {
 	reason: string?,
 }
 
+-- Night events (F23). One shop row of the active event. tierOdds and mutationOdds are on egg rows
+-- only and are exactly what the server rolls; `chance` values sum to 1. `limit` is nil for no limit.
+export type EventShopRow = {
+	id: string,
+	kind: "egg" | "critter",
+	price: number, -- Moon Shards
+	speciesId: string?, -- critter rows
+	limit: number?,
+	bought: number, -- purchases this player made in this event
+	tierOdds: { { tier: Types.Tier, chance: number } }?,
+	mutationOdds: { { mutation: Types.Mutation, chance: number } }?,
+}
+
+-- GetEventState's answer and the EventChanged push. `shards` is always set (leftovers carry over).
+-- The other fields are set only while `active`. `gained` and `capped` are set only on the push that
+-- follows a grant: `capped` true = the daily cap stopped (part of) it.
+export type EventState = {
+	active: boolean,
+	shards: number,
+	eventId: string?,
+	name: string?,
+	endsAt: number?, -- unix seconds UTC
+	shardsToday: number?,
+	dailyCap: number?,
+	wispOdds: { { kind: string, chance: number, shards: number } }?,
+	shop: { EventShopRow }?,
+	gained: number?,
+	capped: boolean?,
+}
+
+-- BuyEventItem's answer. reason (when ok is false): "SwitchedOff" | "NoEvent" | "UnknownItem" |
+-- "NotEnoughShards" | "Limit" | "NotLoaded". critter is the new critter (it may be placed already).
+export type EventBuyResult = {
+	ok: boolean,
+	reason: string?,
+	critter: Types.Critter?,
+	shards: number,
+}
+
 local Net = {}
 
 -- Client -> server requests (RemoteFunctions unless noted).
@@ -178,16 +235,19 @@ Net.Requests = table.freeze({
 	Collect = "Collect", -- () -> number (Glow banked)
 	PlaceCritter = "PlaceCritter", -- (uid, placement, padIndex?) -> boolean
 	BuyEgg = "BuyEgg", -- () -> Critter?
-	UpgradeDen = "UpgradeDen", -- () -> boolean
+	UpgradeDen = "UpgradeDen", -- () -> (boolean, string?): false + a reason ("Need N more Glow", "Max level") when refused
 	GetRaidTargets = "GetRaidTargets", -- () -> { RaidTarget }, revenge rows first
 	-- RemoteEvent: ({ number }) the local player's Roblox block list, sent on join and on every
 	-- change. Distinct positive userIds, at most Config.Matchmaking.maxBlockedUserIds, else ignored.
 	ReportBlocked = "ReportBlocked",
-	-- (targetUserId, revengeRaidId?) -> RaidStart? (nil = refused). Async raids; one at a time.
+	-- (targetUserId, revengeRaidId?) -> RaidStart | RaidRefusal? (RaidRefusal = refused with a public
+	-- reason; nil = malformed call or rate limited). Async raids; one at a time.
 	StartRaid = "StartRaid",
 	-- RemoteEvent: (raidId, critterUid). Async raids: grab a pocket critter (pad prompts do the same).
 	GrabCritter = "GrabCritter",
-	GetRaidLog = "GetRaidLog", -- () -> { RaidLogEntry }; also marks the log seen (raidLogSeenAt)
+	-- (markSeen: boolean?) -> { RaidLogEntry }?; nil = profile not loaded yet (retry). Marks the log
+	-- seen (raidLogSeenAt) only when markSeen == true.
+	GetRaidLog = "GetRaidLog",
 	-- (raidId) -> ReplayPayload?; nil when missing, expired (7 days), not yet saved, or the caller
 	-- is neither the raider nor the defender of that raid.
 	GetReplay = "GetReplay",
@@ -216,9 +276,10 @@ Net.Requests = table.freeze({
 	-- Lockdown, and moves or spawns everything itself (P2.10).
 	UseGear = "UseGear",
 	GetGear = "GetGear", -- () -> { GearSlot }
-	-- (gearId) -> boolean. Buy (level 0 -> 1) or upgrade one gear item with banked Glow, never
-	-- Robux (IncomeService, Economy.buyGear). false = refused, nothing spent: unknown id, gear
-	-- switched off (Config.Gear), max level, or not enough Glow. Fires DenChanged on success; ask
+	-- (gearId) -> (boolean, string?). Buy (level 0 -> 1) or upgrade one gear item with banked Glow,
+	-- never Robux (IncomeService, Economy.buyGear). false = refused, nothing spent, plus a
+	-- player-facing reason when there is one: "Need N more Glow", "Max level", or "Not available
+	-- right now" (switched off or unknown). No reason for a rate limit or a bad argument. Fires DenChanged on success; ask
 	-- GetGear again for the new level.
 	UpgradeGear = "UpgradeGear",
 	-- RemoteEvent: ({ shown: boolean, accepted: boolean }). After the client tried
@@ -229,6 +290,20 @@ Net.Requests = table.freeze({
 	-- for the player's PolicyService answer; restricted or still unknown players never see a
 	-- Robux-linked item (D-061, D-065). Owned passes are left out. Ask again after a purchase.
 	GetShopOffers = "GetShopOffers",
+	-- () -> (boolean, string?). No arguments: the client never sends an amount. Rebirth the den
+	-- (IncomeService, Economy.applyRebirth). true = done: Glow, stored Glow and den level reset,
+	-- critters and gear kept, +1 rebirth and +1 vault slot; DenChanged follows with the new state.
+	-- false = refused, nothing changed, plus a plain reason: "Reach den level N and own a <tier>
+	-- first" (not eligible, or a repeat) or "Wait until your critters are home" (a critter is
+	-- carried or in an open escrow). No reason for a rate limit, a bad call or an unloaded profile.
+	Rebirth = "Rebirth",
+	-- () -> EventState?. The night event state for this player (the balance always, the rest while an
+	-- event is active). nil = profile not loaded yet or rate limited: retry.
+	GetEventState = "GetEventState",
+	-- (itemId) -> EventBuyResult. itemId is a string of at most 32 characters of letters, digits and
+	-- "_". The client never sends a price or amount. A bad argument or a rate limit answers
+	-- UnknownItem with no work done.
+	BuyEventItem = "BuyEventItem",
 })
 
 -- Server -> client pushes (RemoteEvents).
@@ -241,11 +316,19 @@ Net.Pushes = table.freeze({
 	RevengeJoinStatus = "RevengeJoinStatus",
 	-- (OnboardingStatus) after every step the player completes (server event or AckOnboarding)
 	OnboardingChanged = "OnboardingChanged",
+	-- (reason: string) BuyEgg was refused for a reason the player can act on, e.g. "Need 40 more Glow"
+	EggRefused = "EggRefused",
 	-- (GearEvent) gear effects: to every player for the shared world, to the raider for a pocket
 	GearUsed = "GearUsed",
 	-- () a player's first successful raid landed and the server wants the opt-in prompt shown. The
 	-- client checks CanPromptOptInAsync, calls PromptOptIn, then answers with ReportOptInResult.
 	PromptNotificationOptIn = "PromptNotificationOptIn",
+	-- (raidId: string) the join's launch data named a revenge the server re-checked and still holds
+	-- for this player: open the revenge screen for that raid. Never sent for forged or stale data.
+	OpenRevenge = "OpenRevenge",
+	-- (EventState) an event started or ended (to everyone), or this player joined, was granted
+	-- shards (`gained`) or bought something (to that player)
+	EventChanged = "EventChanged",
 })
 
 -- Max requests per player per 10 seconds, enforced server-side.
@@ -254,6 +337,7 @@ Net.Limits = table.freeze({
 	GrabCritter = 5,
 	StartRaid = 3,
 	BuyEgg = 10,
+	UpgradeDen = 5,
 	Lockdown = 3,
 	GetRaidTargets = 3,
 	ReportBlocked = 2,
@@ -268,6 +352,9 @@ Net.Limits = table.freeze({
 	UpgradeGear = 5,
 	ReportOptInResult = 3,
 	GetShopOffers = 3,
+	Rebirth = 2,
+	GetEventState = 5,
+	BuyEventItem = 5,
 })
 
 --[[

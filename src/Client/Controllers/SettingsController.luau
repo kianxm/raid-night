@@ -16,6 +16,7 @@ local Ui = require(Client:WaitForChild("Raid"):WaitForChild("Ui"))
 local Theme = Ui.theme
 local Strings = require(Client:WaitForChild("Hud"):WaitForChild("Strings"))
 local SettingsState = require(Client:WaitForChild("Hud"):WaitForChild("SettingsState"))
+local Audio = require(Client:WaitForChild("Sound"):WaitForChild("Audio"))
 local Request = require(Client:WaitForChild("Request"))
 local MenuController = require(script.Parent:WaitForChild("MenuController")) :: any
 local Net = require(ReplicatedStorage:WaitForChild("Shared"):WaitForChild("Net")) :: any
@@ -78,6 +79,7 @@ local function sliderCard(body: Instance, order: number, title: string, color: C
 			or input.UserInputType == Enum.UserInputType.Touch
 		then
 			dragging = true
+			Audio.play("uiClick") -- on press only, not on every drag step
 			setFromX(input.Position.X)
 		end
 	end)

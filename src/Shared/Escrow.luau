@@ -82,6 +82,12 @@ local Escrow = {}
 -- saved profile in one atomic write that lands only while no server holds that profile, and
 -- returns the saved entry; or, when a server holds it, asks that server (a message) and returns
 -- nil. It errors when it could do neither.
+-- `readAbsentDebit` (optional; Live records) reads, without taking any lock or writing, the debit
+-- entry for the record that a defender's SAVED profile holds (DataService.readSaved: a plain read
+-- that ignores any session lock, even a live server's). A saved entry proves the debit under any
+-- lock: only a lock holder's save writes it and nothing removes it while the raid is open.
+-- nil: no entry, or loaded here, or no save: nothing is proven (the saved data may be older than a
+-- holder's memory), so the record is left.
 export type Store = {
 	loadRecord: (raidId: string) -> EscrowRecord?,
 	saveRecord: (record: EscrowRecord) -> (),
@@ -89,6 +95,7 @@ export type Store = {
 	saveProfile: (profile: PlayerProfile) -> (),
 	saveProfileWithoutEntry: (profile: PlayerProfile, raidId: string) -> (),
 	debitAbsent: ((record: EscrowRecord, now: number) -> AppliedTransfer?)?,
+	readAbsentDebit: ((record: EscrowRecord) -> AppliedTransfer?)?,
 }
 
 local function cloneCritter(critter: Critter): Critter
@@ -204,7 +211,9 @@ end
 	then shield, pair count, revenge token and log (RaidRules.recordIncoming). A Live debit that
 	took no critter and no Glow grants none of those (decision D-033): an empty steal must not
 	use up the raider's pair slot or reward the defender. Its appliedTransfers entry is still
-	written, for idempotency.
+	written, for idempotency. A non-revenge Async record landing while now < defender.shieldUntil
+	is the same: no critter, no Glow, no recordIncoming (the shield is not extended, no log or
+	revenge token), only the appliedTransfers entry.
 	Idempotent: a repeat returns the first result unchanged.
 ]]
 function Escrow.debitDefender(defender: PlayerProfile, record: EscrowRecord, now: number): AppliedTransfer
@@ -219,8 +228,12 @@ function Escrow.debitDefender(defender: PlayerProfile, record: EscrowRecord, now
 	RaidRules.resetDailyIfNeeded(defender, now)
 
 	local live = Escrow.kindOf(record) == "Live"
+	-- A den inside its shield takes nothing from a normal async raid, whatever the raider's server
+	-- knew at the start (review 08): another server's earlier escape may have shielded it since.
+	-- A revenge raid ignores the shield, as at the start (RaidRules.canRaid).
+	local shieldedAsync = not live and not record.isRevenge and now < defender.shieldUntil
 	local taken: Critter? = nil
-	if record.critterUid then
+	if record.critterUid and not shieldedAsync then
 		local critter = defender.critters[record.critterUid]
 		local mayLose = if live
 			then not RaidRules.liveProtectedAtDebit(defender, now, record.liveBaseRate)
@@ -242,8 +255,9 @@ function Escrow.debitDefender(defender: PlayerProfile, record: EscrowRecord, now
 	-- formula) of what is stored now, which the server accrued up to this debit; the snapshot's
 	-- request is only the estimate the raid showed. Never more than is stored.
 	local storedNow = math.floor(defender.stored)
-	local glow = if live
-		then math.clamp(storedNow, 0, record.glowRequested)
+	local glow = if shieldedAsync
+		then 0
+		elseif live then math.clamp(storedNow, 0, record.glowRequested)
 		else math.clamp(
 			RaidRules.lootGlow({ storedGlow = storedNow } :: any, record.isRevenge),
 			0,
@@ -259,8 +273,8 @@ function Escrow.debitDefender(defender: PlayerProfile, record: EscrowRecord, now
 	}
 	defender.appliedTransfers[record.raidId] = applied
 
-	if live and taken == nil and glow == 0 then
-		return applied -- an empty live commit grants nothing (D-033)
+	if shieldedAsync or (live and taken == nil and glow == 0) then
+		return applied -- an empty live commit, or an async one on a shielded den, grants nothing (D-033)
 	end
 	RaidRules.recordIncoming(
 		defender,
@@ -456,7 +470,7 @@ end
 --[[
 	Kill switches (docs/contracts.md, approved by Kian 2026-10-28): may a NEW raid or transfer of
 	this kind start? `raids` is the master switch for every kind. "Async" raids, and any revenge
-	raid, also need `asyncRaids`. Unknown kinds are refused. Pass `Config.Flags` in.
+	raid, also need `asyncRaids`. Unknown kinds are refused. Pass `FlagService.killSwitches()` in.
 
 	Switches only stop new transfers. Nothing below (advance and its steps) reads a flag, so a
 	record already in Pending or Debited always finishes.
@@ -568,6 +582,79 @@ function Escrow.indexAdd(
 	end
 	open[raidId] = { role = if existing then existing.role else role, createdAt = createdAt }
 	return open
+end
+
+--[[
+	Is a revenge token tied up in an unsettled escape? True when the raider's Open_ index lists a
+	Raider entry whose record names `tokenId`, or an entry with no record yet that is younger than
+	`staleSeconds` (its create may still land and nothing says which token it names: fail closed).
+	An index entry exists until the record is terminal, so this stays true through any recovery,
+	however long (the raid lock's 360 s TTL does not matter). `records` holds the stored record
+	of each listed raidId that could be read. Pure: the caller does the reads.
+]]
+function Escrow.revengeTokenOpen(
+	index: EscrowOpenIndex?,
+	records: { [string]: EscrowRecord },
+	tokenId: string,
+	now: number,
+	staleSeconds: number
+): boolean
+	if type(index) ~= "table" then
+		return false
+	end
+	for raidId, entry in index do
+		if entry.role == "Raider" then
+			local record = records[raidId]
+			if record ~= nil then
+				if record.revengeRaidId == tokenId and record.state ~= "Committed" and record.state ~= "Voided" then
+					return true
+				end
+			elseif now - entry.createdAt < staleSeconds then
+				return true
+			end
+		end
+	end
+	return false
+end
+
+--[[
+	Rebirth gate (D-026): which entries of a player's Open_ index still need a step from THIS
+	player, so a rebirth must wait. Returns (blocking, ignored) lists of raidIds.
+	  defender, record Pending   their debit has not landed: blocks
+	  raider, record Debited     their credit has not landed: blocks
+	  no record, entry younger than staleSeconds (may be mid-create): blocks
+	  an unknown role with an unsettled record: blocks (fail closed)
+	  anything else (record Committed or Voided, a step that is the other party's, a record-less
+	  stale entry): ignored, so a raid stuck on the other party never blocks this player for good.
+	`records` holds the stored record of each listed raidId that could be read. Pure.
+]]
+function Escrow.rebirthBlockers(
+	index: EscrowOpenIndex?,
+	records: { [string]: EscrowRecord },
+	now: number,
+	staleSeconds: number
+): ({ string }, { string })
+	local blocking, ignored = {}, {}
+	if type(index) ~= "table" then
+		return blocking, ignored
+	end
+	for raidId, entry in index do
+		local record = records[raidId]
+		local blocks
+		if record == nil then
+			blocks = now - entry.createdAt < staleSeconds
+		else
+			if entry.role == "Defender" then
+				blocks = record.state == "Pending"
+			elseif entry.role == "Raider" then
+				blocks = record.state == "Debited"
+			else
+				blocks = record.state ~= "Committed" and record.state ~= "Voided" -- unknown role: fail closed (review 17 nit B)
+			end
+		end
+		table.insert(if blocks then blocking else ignored, raidId)
+	end
+	return blocking, ignored
 end
 
 -- Saves a debit the defender's profile already holds, then records it. Shared by advance and
@@ -682,7 +769,9 @@ end
 	    defender's lock, without an entry), then Voided. A server whose session went stale (another
 	    server took the lock and may hold the debit) fails the proof and leaves the record alone.
 	  Debited, raider present: credit and commit.
-	  Anything whose party is absent is left as is, for that party's next load.
+	  Pending, defender absent: store.readAbsentDebit (a read, no lock): a saved debit -> record
+	    Debited (then credited if the raider is present); anything else is left, never voided.
+	  Anything else whose party is absent is left as is, for that party's next load.
 	An Async record is never voided: settleAsync delivers its debit (to an absent defender too)
 	and credits the raider where present.
 ]]
@@ -710,20 +799,32 @@ function Escrow.recover(
 
 	if record.state == "Pending" then
 		if not isPresent(record.defenderUserId) then
-			return record
-		end
-		local defender = store.loadProfile(record.defenderUserId)
-		local applied = defender.appliedTransfers[raidId]
-		if applied == nil then
-			store.saveProfileWithoutEntry(defender, raidId) -- errors unless proven: no void
-			check("provedNoDebit")
-			Escrow.void(record, defender, now)
+			-- The defender may have left with the debit already saved (their final save on leave
+			-- or shutdown wrote it before the record did): finish from that saved entry. Never void
+			-- here: an absent defender proves nothing.
+			local readAbsentDebit = store.readAbsentDebit
+			local saved = if readAbsentDebit then readAbsentDebit(record) else nil
+			if saved == nil then
+				return record
+			end
+			assert(saved.role == "Debit", "recover: raidId already used for a credit")
+			Escrow.markDebited(record, saved, now)
 			store.saveRecord(record)
-			check("savedRecordVoided")
-			return record
+			check("savedRecordDebited")
+		else
+			local defender = store.loadProfile(record.defenderUserId)
+			local applied = defender.appliedTransfers[raidId]
+			if applied == nil then
+				store.saveProfileWithoutEntry(defender, raidId) -- errors unless proven: no void
+				check("provedNoDebit")
+				Escrow.void(record, defender, now)
+				store.saveRecord(record)
+				check("savedRecordVoided")
+				return record
+			end
+			assert(applied.role == "Debit", "recover: raidId already used for a credit")
+			commitDebit(store, record, defender, applied, now, check)
 		end
-		assert(applied.role == "Debit", "recover: raidId already used for a credit")
-		commitDebit(store, record, defender, applied, now, check)
 	end
 
 	if record.state == "Debited" and isPresent(record.raiderUserId) then

@@ -25,7 +25,7 @@
 	Revisit when P2.5 adds an inventory UI (placing from Inventory becomes the player's choice).
 
 	Remotes live in ReplicatedStorage.Remotes, named exactly as in Shared/Net.luau:
-	  RemoteFunctions GetDenState, Collect, PlaceCritter, BuyEgg, UpgradeDen, UpgradeGear
+	  RemoteFunctions GetDenState, Collect, PlaceCritter, BuyEgg, UpgradeDen, UpgradeGear, Rebirth
 	  RemoteEvent     DenChanged (DenState), fired to the owner after every change
 	Every request is rate-limited per player (Net.Limits, per 10 s) and every payload is checked.
 
@@ -87,13 +87,16 @@
 	per-player budget for player actions). Economy flows: Glow source Collect, sinks Egg,
 	DenUpgrade, GearUpgrade; DenGlow source DenOfflineIncome (the offline gap, logged when the
 	first accrue of a load pays it) and DenIncome (online income, summed in the helper and logged
-	before each collect and at the leave), sink DenCollect. Rebirth is not served yet: its
-	`rebirth` event and Rebirth sink belong to the handler that serves it.
+	before each collect and at the leave), sink DenCollect. Rebirth (F25): the `rebirth` event
+	(count, days since join) and the Glow sink Rebirth (banked Glow lost) and the DenGlow sink DenRebirth (stored Glow lost)
+	are logged once per rebirth; a zero amount logs nothing (Analytics skips it).
 ]]
 
 local Players = game:GetService("Players")
 local ReplicatedStorage = game:GetService("ReplicatedStorage")
 local HttpService = game:GetService("HttpService")
+local RunService = game:GetService("RunService")
+local ServerStorage = game:GetService("ServerStorage")
 
 local Shared = ReplicatedStorage.Shared
 local Economy = require(Shared.Economy) :: any
@@ -105,8 +108,10 @@ local Plots = require(Shared.Plots) :: any
 local Profile = require(Shared.Profile) :: any
 local GearRules = require(Shared.GearRules) :: any
 local DataService = require(script.Parent.DataService) :: any
+local FlagService = require(script.Parent.FlagService) :: any
 local AnalyticsService = require(script.Parent.AnalyticsService) :: any
 local DenWorldService = require(script.Parent.DenWorldService) :: any
+local GearSwitches = require(script.Parent.Parent.Raid.GearSwitches) :: any
 local CritterView = require(script.Parent.Parent.Economy.CritterView) :: any
 
 local LIMIT_WINDOW_SECONDS = 10
@@ -115,6 +120,7 @@ local MAX_UID_LENGTH = 64
 local random = Random.new()
 local remotes: Folder
 local denChanged: RemoteEvent
+local eggRefused: RemoteEvent
 local critterLock: ((number, string) -> boolean)? = nil
 type Perks = { extraVaultSlots: (number) -> number, autoCollect: (number) -> boolean }
 local perks: Perks = {
@@ -125,6 +131,12 @@ local perks: Perks = {
 		return false
 	end,
 }
+local rebirthGate: ((number) -> boolean)? = nil -- EscrowService.hasOpenEscrow (it requires this module)
+local rebirthing: { [number]: boolean } = {}
+-- userId -> os.clock() until which a gate refusal ("an escrow is open") is answered without
+-- reading storage again. It only short-circuits a refusal; a rebirth always passes the gate read.
+local gateRefusedUntil: { [number]: number } = {}
+local GATE_REFUSAL_CACHE_SECONDS = 30
 local stations: { [number]: { buy: ProximityPrompt, upgrade: ProximityPrompt } } = {}
 -- The critter models this service built for each player's den: uid -> model and the pad it was
 -- drawn on and its CritterView.lookKey. Cleared on plot release and player leave.
@@ -289,9 +301,13 @@ end
 type GlowEntry = { state: any, profile: any, income: number }
 local glowEntries: { [number]: GlowEntry } = {}
 
+-- The live `purchases` flag, cached so every accrue in one pass uses one value. Changed only by
+-- the FlagService listener in start(), which accrues everyone at the OLD value first.
+local purchasesEnabled = false
+
 local function glowSettings(): any
 	return {
-		purchasesEnabled = Config.Flags.purchases == true,
+		purchasesEnabled = purchasesEnabled,
 		vipBoostsOffline = Config.Purchases.vipBoostsOffline == true,
 	}
 end
@@ -398,6 +414,22 @@ local function releaseGlow(userId: number, profile: any)
 		Economy.accrue(profile, os.time())
 	end
 end
+-- FlagService listener (no yield): when `purchases` flips, pay every loaded player's gap at the
+-- OLD factor, then swap, so a live flip never pays the gap backwards.
+local function onPurchasesFlag(name: string, on: boolean, _wasOn: boolean)
+	if name ~= "purchases" or on == purchasesEnabled then
+		return
+	end
+	local at = os.time()
+	for userId, entry in glowEntries do
+		local profile = DataService.getProfile(userId)
+		if profile and loadedEntry(profile) == entry then
+			local wasJoined = entry.state.joined == true
+			noteIncome(entry, profile, Economy.accrueBoosted(entry.state, profile, at, glowSettings()), wasJoined)
+		end
+	end
+	purchasesEnabled = on
+end
 -- END GLOW FACTOR HELPER --------------------------------------------------------------------------
 
 -- Pushes ----------------------------------------------------------------------------------------
@@ -414,7 +446,9 @@ local function push(player: Player)
 	Economy.autoPlace(profile, physicalPads(player), now, function(uid: string): boolean
 		return isLocked(userId, uid)
 	end)
-	denChanged:FireClient(player, Economy.denState(profile, perks.extraVaultSlots(userId)))
+	local onboarding = Profile.onboardingStatus(profile)
+	denChanged:FireClient(player, Economy.denState(profile, perks.extraVaultSlots(userId), onboarding))
+	player:SetAttribute("EggPrice", Economy.eggCost(profile, onboarding)) -- display only
 	local plot = DenWorldService.getPlot(player)
 	-- P2.3: show a newly unlocked pad at once, before critters are drawn on it (RaidService also
 	-- syncs it at 2 Hz). setShownPads exists only once P2.3's DenWorldService is in.
@@ -432,8 +466,20 @@ function IncomeService.refresh(player: Player)
 	push(player)
 end
 
+-- One lock source only: a second, different function is an error (it would silently switch the
+-- first off). Passing nil clears it; setting the same function again is a no-op.
 function IncomeService.setCritterLock(fn: ((number, string) -> boolean)?)
+	if fn ~= nil and critterLock ~= nil and critterLock ~= fn then
+		error("IncomeService.setCritterLock: a different critter lock is already registered", 2)
+	end
 	critterLock = fn
+end
+
+function IncomeService.setRebirthGate(fn: (number) -> boolean)
+	if rebirthGate ~= nil and rebirthGate ~= fn then
+		error("IncomeService.setRebirthGate: a different rebirth gate is already registered", 2)
+	end
+	rebirthGate = fn
 end
 
 function IncomeService.setPerks(hooks: Perks)
@@ -504,7 +550,11 @@ local function collect(player: Player, profile: any, now: number, auto: boolean?
 	if banked > 0 then
 		onboard(player, "collect") -- before the push, so the station shows the onboarding egg price
 	end
-	push(player)
+	-- The change is saved: a failed push must not turn it into a "failed" answer.
+	local pushed, pushErr = pcall(push, player)
+	if not pushed then
+		warn(`[IncomeService] push after collect failed for {player.UserId}: {pushErr}`)
+	end
 	return banked
 end
 
@@ -522,38 +572,60 @@ local function buyEgg(player: Player, profile: any, now: number): any
 		physicalPads = physicalPads(player),
 	}, onboarding)
 	if critter then
-		if not critter.untradeable then
-			onboard(player, "buyEgg")
-		end
-		AnalyticsService.track(player, "egg_bought", {
-			tier = tierOf(critter.speciesId),
-			price = price,
-			denLevel = denLevel,
-		})
-		AnalyticsService.economy(player, "Egg", price, profile.glow) -- 0 (a rescue egg) logs nothing
-		push(player)
-		if critter.untradeable then
-			-- The free egg is the hatch. buyEgg (or push's auto-place) puts it straight on a pad,
-			-- which is Appendix C's "place it", so that step is done too.
-			onboard(player, "hatch")
-			local hatched = profile.critters[critter.uid]
-			if hatched and hatched.placement == "Pad" then
-				onboard(player, "place")
+		-- Bought: nothing after the debit may turn the sale into a nil for the client.
+		local ok, err = pcall(function()
+			-- The onboarding discount is spent synchronously, before anything can yield (review 11).
+			if not critter.untradeable then
+				onboard(player, "buyEgg")
 			end
+			AnalyticsService.track(player, "egg_bought", {
+				tier = tierOf(critter.speciesId),
+				price = price,
+				denLevel = denLevel,
+			})
+			AnalyticsService.economy(player, "Egg", price, profile.glow) -- 0 (a rescue egg) logs nothing
+			if critter.untradeable then
+				onboard(player, "hatch") -- the free egg is the hatch; recorded before the push
+			end
+			push(player)
+			if critter.untradeable then
+				-- Economy.buyEgg or the push's auto-place puts it on a pad, which is Appendix C's "place it".
+				local hatched = profile.critters[critter.uid]
+				if hatched and hatched.placement == "Pad" then
+					onboard(player, "place")
+				end
+			end
+		end)
+		if not ok then
+			warn(`[IncomeService] after the egg purchase failed for {player.UserId}: {err}`)
 		end
 		return table.clone(critter)
+	end
+	-- Tell the player why, so the client never has to work a price out. Still returns nil.
+	local reason = Economy.eggRefusal(profile, onboarding)
+	if reason then
+		eggRefused:FireClient(player, reason)
 	end
 	return nil
 end
 
-local function upgradeDen(player: Player, profile: any, now: number): boolean
+-- (success, reason): on a refusal the reason is a short player-facing line built here from
+-- Economy ("Need N more Glow", "Max level"), never from client input.
+local function upgradeDen(player: Player, profile: any, now: number): (boolean, string?)
 	local cost = Economy.upgradeCost(profile.denLevel)
 	local ok = Economy.upgradeDen(profile, now)
-	if ok then
+	if not ok then
+		return false, Economy.denUpgradeRefusal(profile)
+	end
+	-- The change is saved: nothing after it may turn it into a "failed" answer.
+	local pushed, pushErr = pcall(function()
 		AnalyticsService.economy(player, "DenUpgrade", cost, profile.glow)
 		push(player)
+	end)
+	if not pushed then
+		warn(`[IncomeService] after the den upgrade failed for {player.UserId}: {pushErr}`)
 	end
-	return ok
+	return true, nil
 end
 
 -- Economy.buyGear's rules, from GearRules and Profile (Economy cannot require them: a cycle).
@@ -563,21 +635,103 @@ local GEAR_SHOP = {
 	setLevel = Profile.setGearLevel,
 	upgradeCost = GearRules.upgradeCost,
 	switchedOn = function(gearId: any): boolean
-		return GearRules.switchedOn(Config.Gear, gearId)
+		-- A Studio switch override counts for a purchase only on Memory profiles: it can never write
+		-- gear to the test game's store.
+		local gear = if DataService.persistence() == "Memory" then GearSwitches.effective() else Config.Gear
+		return GearRules.switchedOn(gear, gearId)
 	end,
 }
 
-local function upgradeGear(player: Player, profile: any, now: number, gearId: any): boolean
+local function upgradeGear(player: Player, profile: any, now: number, gearId: any): (boolean, string?)
 	if type(gearId) ~= "string" or #gearId > MAX_UID_LENGTH then
-		return false
+		return false, nil
 	end
 	local ok, _, spent = Economy.buyGear(profile, gearId, now, GEAR_SHOP)
 	if not ok then
-		return false
+		return false, Economy.gearRefusal(profile, gearId, GEAR_SHOP)
 	end
-	AnalyticsService.economy(player, "GearUpgrade", spent, profile.glow)
-	push(player)
-	return true
+	-- The change is saved: nothing after it may turn it into a "failed" answer.
+	local pushed, pushErr = pcall(function()
+		AnalyticsService.economy(player, "GearUpgrade", spent, profile.glow)
+		push(player)
+	end)
+	if not pushed then
+		warn(`[IncomeService] after the gear upgrade failed for {player.UserId}: {pushErr}`)
+	end
+	return true, nil
+end
+
+-- Rebirth (F25, D-026). No arguments: the server decides everything. Economy.applyRebirth checks
+-- the rules and is the only writer; `critterLock` (RaidService) holds every carried critter and
+-- every critter in an escrow that has not settled, so any one of them refuses the rebirth. A
+-- second request finds den level 1 and is refused as not eligible, so it can happen only once.
+local function rebirth(player: Player, profile: any, now: number): (boolean, string?)
+	local userId = player.UserId
+	if rebirthing[userId] then
+		return false, Economy.rebirthRefusal("busy") -- a request is already running
+	end
+	if not Economy.canRebirth(profile) then
+		return false, Economy.rebirthRefusal(nil)
+	end
+	if critterLock == nil then
+		return false, Economy.rebirthRefusal("a critter is locked") -- no lock source: fail closed
+	end
+	if (gateRefusedUntil[userId] or 0) > os.clock() then
+		return false, Economy.rebirthRefusal("a critter is locked")
+	end
+	-- D-026 across servers: an escrow still open anywhere (async raid settling elsewhere) refuses.
+	-- The read yields, so the in-flight flag makes a double tap rebirth once; unreadable or no gate
+	-- fails closed.
+	rebirthing[userId] = true
+	local gateOk, open = false, true
+	if rebirthGate then
+		gateOk, open = pcall(rebirthGate, userId)
+	end
+	rebirthing[userId] = nil
+	if gateOk and open == true and player.Parent ~= nil then -- not for a player who left during the read
+		gateRefusedUntil[userId] = os.clock() + GATE_REFUSAL_CACHE_SECONDS
+	end
+	if not gateOk or open ~= false or DataService.getProfile(userId) ~= profile then
+		return false, Economy.rebirthRefusal("a critter is locked")
+	end
+	now = os.time()
+	IncomeService.accrue(profile, now) -- the read yielded: accrue again before the reset
+	local lostGlow, lostStored = math.floor(profile.glow), math.floor(profile.stored)
+	local ok, why = Economy.applyRebirth(profile, now, function(uid: string): boolean
+		return isLocked(userId, uid)
+	end)
+	if not ok then
+		return false, Economy.rebirthRefusal(why)
+	end
+	-- The change is made: nothing after it may turn it into a "failed" answer.
+	-- Analytics and the den push each get their own pcall: a throw in one never skips the other.
+	local logged, logErr = pcall(function()
+		AnalyticsService.track(player, "rebirth", {
+			count = profile.rebirths,
+			daysSinceJoin = math.max(0, (now - profile.createdAt) / 86400),
+		})
+		AnalyticsService.economy(player, "Rebirth", lostGlow, 0) -- banked Glow
+		AnalyticsService.economy(player, "DenRebirth", lostStored, 0) -- den-stored Glow (DenGlow)
+	end)
+	if not logged then
+		warn(`[IncomeService] rebirth analytics failed for {userId}: {logErr}`)
+	end
+	local pushed, pushErr = pcall(push, player)
+	if not pushed then
+		warn(`[IncomeService] den push after the rebirth failed for {userId}: {pushErr}`)
+	end
+	-- A rebirth is permanent, so ask for a save now instead of waiting for the autosave. Off the
+	-- request thread (a save can take seconds); a failure only leaves it to the autosave.
+	local count = profile.rebirths
+	task.spawn(function()
+		local saved, saveErr = pcall(DataService.saveNow, userId, function(data: any): boolean
+			return type(data) == "table" and data.rebirths >= count
+		end)
+		if not saved then
+			warn(`[IncomeService] rebirth save for {userId} failed: {saveErr}`)
+		end
+	end)
+	return true, nil
 end
 
 local function placeCritter(player: Player, profile: any, now: number, uid: any, placement: any, padIndex: any): boolean
@@ -601,9 +755,12 @@ local function placeCritter(player: Player, profile: any, now: number, uid: any,
 			tier = tierOf(if critter then critter.speciesId else ""),
 			placement = placement,
 		})
-		push(player)
 		if placement == "Pad" then
-			onboard(player, "place")
+			onboard(player, "place") -- before the push, so a failing push cannot skip it
+		end
+		local pushed, pushErr = pcall(push, player)
+		if not pushed then
+			warn(`[IncomeService] push after placing a critter failed for {player.UserId}: {pushErr}`)
 		end
 	end
 	return ok
@@ -611,8 +768,8 @@ end
 
 -- Wraps a handler: rate limit, loaded profile, and no error ever reaches the client. The den
 -- accrues through the helper first, and the handler gets that same `now`.
-local function guarded(name: string, failValue: any, handler: (Player, any, number, ...any) -> any)
-	return function(player: Player, ...: any): any
+local function guarded(name: string, failValue: any, handler: (Player, any, number, ...any) -> (any, any))
+	return function(player: Player, ...: any): (any, any)
 		if not allow(player, name) then
 			return failValue
 		end
@@ -620,7 +777,7 @@ local function guarded(name: string, failValue: any, handler: (Player, any, numb
 		if not profile then
 			return failValue
 		end
-		local ok, result = pcall(function(...: any): any
+		local ok, result, reason = pcall(function(...: any): (any, any)
 			local now = os.time()
 			IncomeService.accrue(profile, now)
 			return handler(player, profile, now, ...)
@@ -629,13 +786,13 @@ local function guarded(name: string, failValue: any, handler: (Player, any, numb
 			warn(`[IncomeService] {name} failed for {player.UserId}: {result}`)
 			return failValue
 		end
-		return result
+		return result, reason -- reason is nil except for UpgradeDen / UpgradeGear refusals
 	end
 end
 
 local handlers = {
 	GetDenState = guarded(Net.Requests.GetDenState, nil, function(player, profile, _now)
-		return Economy.denState(profile, perks.extraVaultSlots(player.UserId))
+		return Economy.denState(profile, perks.extraVaultSlots(player.UserId), Profile.onboardingStatus(profile))
 	end),
 	Collect = guarded(Net.Requests.Collect, 0, function(player, profile, now)
 		return collect(player, profile, now, false) -- client arguments never reach `auto`
@@ -644,6 +801,7 @@ local handlers = {
 	BuyEgg = guarded(Net.Requests.BuyEgg, nil, buyEgg),
 	UpgradeDen = guarded(Net.Requests.UpgradeDen, false, upgradeDen),
 	UpgradeGear = guarded(Net.Requests.UpgradeGear, false, upgradeGear),
+	Rebirth = guarded(Net.Requests.Rebirth, false, rebirth),
 }
 
 -- Auto-collect pass: banks each online owner's stored Glow every Config.Purchases.autoCollectSeconds
@@ -707,12 +865,12 @@ local function buildStation(player: Player, plot: number)
 	end
 
 	local belt = stationPart("EggConveyor", 20, 2, Vector3.new(4, 1.2, 12), Color3.fromRGB(50, 56, 84))
-	local egg = stationPart("Egg", 20, -2, Vector3.new(2.4, 3, 2.4), Color3.fromRGB(255, 244, 200))
+	local egg = stationPart("Egg", 20, -2, Vector3.new(1.7, 2.1, 1.7), Color3.fromRGB(255, 244, 200))
 	egg.Shape = Enum.PartType.Ball
-	egg.Material = Enum.Material.Neon
+	egg.Material = Enum.Material.SmoothPlastic
 	egg.CFrame = egg.CFrame + Vector3.new(0, belt.Size.Y, 0)
-	local jar = stationPart("GlowJar", -20, 2, Vector3.new(3, 4, 3), Color3.fromRGB(120, 230, 255))
-	jar.Material = Enum.Material.Neon
+	local jar = stationPart("GlowJar", -20, 2, Vector3.new(2.1, 2.8, 2.1), Color3.fromRGB(120, 230, 255))
+	jar.Material = Enum.Material.Glass
 	jar.Transparency = 0.3
 	local plinth = stationPart("UpgradePlinth", -20, -10, Vector3.new(4, 3, 4), Color3.fromRGB(90, 80, 140))
 
@@ -721,6 +879,72 @@ local function buildStation(player: Player, plot: number)
 	local upgrade = prompt(plinth, "Upgrade Den", Enum.KeyCode.E, handlers.UpgradeDen)
 	station.Parent = contents
 	stations[plot] = { buy = buy, upgrade = upgrade }
+end
+
+-- Studio test hook ------------------------------------------------------------------------------
+
+--[[
+	Studio only: ServerStorage.RebirthTestHook (BindableFunction), created only when
+	RunService:IsStudio() (never in a live server) and used only with memory profiles
+	(ServerStorage attribute StudioMemoryProfiles = true before Play), so it can never write to a
+	saved profile. From a Studio server context (execute_luau):
+	  local H = game:GetService("ServerStorage").RebirthTestHook
+	  H:Invoke("seed", userId?)   puts that player (default: the first one here) at the max den
+	                              level with one Config.Economy.rebirthMinTier critter in the bag,
+	                              so the Rebirth button shows. Returns a status line.
+	  H:Invoke("state", userId?)  den level, rebirths, vault slots, canRebirth.
+]]
+
+local function testHook(command: any, userId: any): string
+	if DataService.persistence() ~= "Memory" then
+		return "refused: set ServerStorage attribute StudioMemoryProfiles = true before Play (memory profiles only)"
+	end
+	local player: Player? = if type(userId) == "number"
+		then Players:GetPlayerByUserId(userId)
+		else Players:GetPlayers()[1]
+	local profile = if player then DataService.getProfile(player.UserId) else nil
+	if not (player and profile) then
+		return "error: no loaded player"
+	end
+	if command == "seed" then
+		local now = os.time()
+		IncomeService.accrue(profile, now)
+		profile.denLevel = Config.Economy.maxDenLevel
+		if not Economy.canRebirth(profile) then
+			local species = CritterCatalog.byTier(Config.Economy.rebirthMinTier)[1]
+			local uid = HttpService:GenerateGUID(false)
+			profile.critters[uid] = {
+				uid = uid,
+				speciesId = species.id,
+				mutation = "None",
+				placement = "Inventory",
+				padIndex = nil,
+				acquiredAt = now,
+				stolenLockUntil = nil,
+				untradeable = false,
+			}
+		end
+		push(player)
+		return `seeded: den level {profile.denLevel}, canRebirth {Economy.canRebirth(profile)}`
+	elseif command == "state" then
+		return `den level {profile.denLevel}, rebirths {profile.rebirths}, vaultSlots {profile.vaultSlots}, canRebirth {Economy.canRebirth(
+			profile
+		)}`
+	end
+	return "error: unknown command (seed, state)"
+end
+
+local function installTestHook()
+	if not RunService:IsStudio() then
+		return
+	end
+	local bindable = Instance.new("BindableFunction")
+	bindable.Name = "RebirthTestHook"
+	bindable.OnInvoke = function(command: any, userId: any): string
+		local ok, result = pcall(testHook, command, userId)
+		return if ok then result else `error: {result}`
+	end
+	bindable.Parent = ServerStorage
 end
 
 -- Lifecycle --------------------------------------------------------------------------------------
@@ -737,6 +961,8 @@ local function makeRemote(className: string, name: string): Instance
 end
 
 function IncomeService.start()
+	purchasesEnabled = FlagService.get("purchases")
+	FlagService.onChanged(onPurchasesFlag)
 	local folder = ReplicatedStorage:FindFirstChild("Remotes")
 	if not (folder and folder:IsA("Folder")) then
 		folder = Instance.new("Folder")
@@ -745,6 +971,7 @@ function IncomeService.start()
 	end
 	remotes = folder :: Folder
 	denChanged = makeRemote("RemoteEvent", Net.Pushes.DenChanged) :: RemoteEvent
+	eggRefused = makeRemote("RemoteEvent", Net.Pushes.EggRefused) :: RemoteEvent
 	for name, handler in handlers do
 		local remote = makeRemote("RemoteFunction", Net.Requests[name]) :: RemoteFunction
 		remote.OnServerInvoke = handler
@@ -778,6 +1005,7 @@ function IncomeService.start()
 	DataService.onProfileReleasing(releaseGlow)
 	Players.PlayerRemoving:Connect(function(player: Player)
 		windows[player] = nil
+		gateRefusedUntil[player.UserId] = nil
 		drawn[player] = nil
 		-- A player whose profile never loaded here (or whose lock was taken) has no release: drop
 		-- their entry once nothing here holds their profile.
@@ -789,6 +1017,7 @@ function IncomeService.start()
 		end)
 	end)
 	task.spawn(autoCollectLoop)
+	installTestHook()
 end
 
 return IncomeService

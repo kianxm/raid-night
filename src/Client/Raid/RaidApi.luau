@@ -22,6 +22,8 @@ local TARGETS_TTL = 8 -- GetRaidTargets is limited to 3 per 10 s; screens share 
 
 local RaidApi = {}
 RaidApi.USE_MOCK = USE_MOCK
+-- Reason of the last refused StartRaid, when the server gives one (display only).
+RaidApi.lastRefusal = nil :: string?
 
 local startedEvent = Instance.new("BindableEvent")
 local endedEvent = Instance.new("BindableEvent")
@@ -29,12 +31,31 @@ local revengeEvent = Instance.new("BindableEvent")
 -- Fires (raidId, targetUserId, endsAt, gatePosition?, critterCount, isRevenge) when a raid begins.
 -- endsAt is server time: compare with workspace:GetServerTimeNow().
 RaidApi.raidStarted = startedEvent.Event
+-- Fired (revengeRaidId, "Taken" | "Expired") when the client learns a revenge token is spent or gone.
+local revengeClosedEvent = Instance.new("BindableEvent")
+RaidApi.revengeClosed = revengeClosedEvent.Event
+function RaidApi.noteRevengeClosed(revengeRaidId: string, how: string)
+	revengeClosedEvent:Fire(revengeRaidId, how)
+end
 -- Fires (RaidEnd) when it ends.
 RaidApi.raidEnded = endedEvent.Event
 -- Fires (RevengeJoinStatus) for the JoinRevengeServer reply and the RevengeJoinStatus push.
 RaidApi.revengeStatus = revengeEvent.Event
 
-local nameCache: { [number]: string } = {}
+-- Fires (raidId) when the server's OpenRevenge push arrives (a launch from a notification). The id is
+-- also kept until a screen takes it, so a push that lands before the Raid Log exists is not lost.
+local openRevengeEvent = Instance.new("BindableEvent")
+RaidApi.openRevenge = openRevengeEvent.Event
+local queuedOpenRevenge: string? = nil
+function RaidApi.takeOpenRevenge(): string?
+	local id = queuedOpenRevenge
+	queuedOpenRevenge = nil
+	return id
+end
+
+local nameCache: { [number]: string } = {} -- real names only: a failed lookup is never kept as a name
+local nameFailedAt: { [number]: number } = {} -- failed lookups wait a short while before the next try
+local NAME_RETRY = 20
 local targetsCache: { at: number, list: { any } }? = nil
 local started = false
 
@@ -56,8 +77,34 @@ function RaidApi.nameFor(userId: number): string
 	if cached then
 		return cached
 	end
+	local failed = nameFailedAt[userId]
+	if failed and os.clock() - failed < NAME_RETRY then
+		return Strings.raiderFallback
+	end
 	local ok, name = pcall(Players.GetNameFromUserIdAsync, Players, userId)
-	nameCache[userId] = if ok then name else Strings.raiderFallback
+	if ok and type(name) == "string" then
+		nameCache[userId] = name
+		return name
+	end
+	nameFailedAt[userId] = os.clock()
+	return Strings.raiderFallback
+end
+
+-- The real name if we have one (a player called "Raider" is still known), else nil.
+function RaidApi.knownName(userId: number): string?
+	if USE_MOCK then
+		return RaidMock.nameFor(userId)
+	end
+	return nameCache[userId]
+end
+
+-- One fresh lookup now, ignoring the retry wait. nil when the name still cannot be loaded.
+function RaidApi.retryName(userId: number): string?
+	if USE_MOCK then
+		return RaidMock.nameFor(userId)
+	end
+	nameFailedAt[userId] = nil
+	RaidApi.nameFor(userId)
 	return nameCache[userId]
 end
 
@@ -89,6 +136,7 @@ function RaidApi.startRaid(targetUserId: number, revengeRaidId: string?): any?
 		gate = if type(start) == "table" then start.gatePosition else nil
 	end
 	targetsCache = nil
+	RaidApi.lastRefusal = if type(start) == "table" and type(start.reason) == "string" then start.reason else nil
 	if type(start) ~= "table" or type(start.raidId) ~= "string" then
 		return nil
 	end
@@ -111,12 +159,14 @@ function RaidApi.joinRevengeServer(revengeRaidId: string): any?
 	return nil
 end
 
-function RaidApi.getRaidLog(): { any }
+-- nil = the server is not ready yet (profile loading); callers retry. markSeen only when the
+-- player is actually looking at the log.
+function RaidApi.getRaidLog(markSeen: boolean?): { any }?
 	if USE_MOCK then
 		return RaidMock.getRaidLog()
 	end
-	local result = invoke(Net.Requests.GetRaidLog)
-	return if type(result) == "table" then result else {}
+	local result = invoke(Net.Requests.GetRaidLog, markSeen == true)
+	return if type(result) == "table" then result else nil
 end
 
 function RaidApi.getReplay(raidId: string): any?
@@ -199,6 +249,14 @@ local function hookRemotes(folder: Instance)
 				if type(payload) == "table" and type(payload.state) == "string" then
 					revengeEvent:Fire(payload)
 				end
+			end)
+		elseif child.Name == Net.Pushes.OpenRevenge then
+			child.OnClientEvent:Connect(function(raidId: any)
+				if type(raidId) ~= "string" or raidId == "" or #raidId > 100 then
+					return
+				end
+				queuedOpenRevenge = raidId
+				openRevengeEvent:Fire(raidId)
 			end)
 		elseif child.Name == Net.Requests.ReportBlocked then
 			watchBlocked(child)

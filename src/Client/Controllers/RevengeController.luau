@@ -24,6 +24,7 @@ local RaidMath = require(Raid:WaitForChild("RaidMath"))
 local Toast = require(Raid:WaitForChild("Toast"))
 local Ui = require(Raid:WaitForChild("Ui"))
 local Theme = require(script.Parent.Parent:WaitForChild("Ui"):WaitForChild("Theme"))
+local PadNav = require(script.Parent.Parent:WaitForChild("Ui"):WaitForChild("PadNav"))
 local LogKit = require(script.Parent.Parent:WaitForChild("Ui"):WaitForChild("LogKit"))
 
 local COLOR = {
@@ -54,6 +55,7 @@ local denButton: TextButton
 local pending: Pending? = nil
 local busy = false
 local joinToken = 0
+local tokenByRaid: { [string]: string } = {} -- started revenge raidId -> the token it spends
 
 local function setStatus(text: string)
 	statusLabel.Text = text
@@ -77,11 +79,21 @@ local function startAsync(userId: number, raidId: string, fromCard: boolean)
 		local start = RaidApi.startRaid(userId, raidId)
 		busy = false
 		if start then
+			-- The token is spent only when the raid ends escaped or pending (see raidEnded below);
+			-- a Retreat, Timeout or Tagged end keeps it, so the log row stays live until then.
+			tokenByRaid[start.raidId] = raidId
 			close()
-		elseif fromCard then
-			setStatus(Strings.portalRefused)
 		else
-			Toast.show(Strings.portalRefused)
+			local reason = RaidApi.lastRefusal
+			if reason == "RevengeExpired" then
+				RaidApi.noteRevengeClosed(raidId, "Expired")
+			end
+			local line = (Strings :: any)[RaidMath.refuseKey(reason)]
+			if fromCard then
+				setStatus(line)
+			else
+				Toast.show(line)
+			end
 		end
 	end)
 end
@@ -117,6 +129,9 @@ local function applyStatus(status: any)
 			end
 		end)
 	else -- Failed
+		if status.reason == "NoToken" or status.reason == "Expired" then
+			RaidApi.noteRevengeClosed(p.raidId, if status.reason == "Expired" then "Expired" else "Taken")
+		end
 		busy = false
 		joinToken += 1
 		Ui.setButton(joinButton, Strings.revengeJoinLive, COLOR.glow, false)
@@ -159,7 +174,14 @@ function RevengeController.showClosed(userId: number)
 end
 
 local function buildChoice(gui: ScreenGui)
-	card = LogKit.popup(gui, "RevengeCard", COLOR.revenge, UDim2.fromScale(0.92, 0.92), Vector2.new(620, 330))
+	card = LogKit.popup(
+		gui,
+		"RevengeCard",
+		Theme.color.raid,
+		UDim2.fromScale(0.92, 0.92),
+		Vector2.new(620, 330),
+		Strings.ribbonRevenge
+	)
 
 	local face = LogKit.avatar(card, "??", COLOR.revenge, 52)
 	face.Position = UDim2.fromOffset(16, 18)
@@ -187,6 +209,7 @@ local function buildChoice(gui: ScreenGui)
 
 	local x = LogKit.closeX(card)
 	x.Activated:Connect(close)
+	PadNav.register(card, close)
 
 	-- Two option cards side by side: Raid their den (primary) and Join their server.
 	local function option(name: string, x0: number, title: string, body: string, note: string): Frame
@@ -260,7 +283,14 @@ local function buildChoice(gui: ScreenGui)
 end
 
 local function buildClosed(gui: ScreenGui)
-	closedCard = LogKit.popup(gui, "RevengeClosed", COLOR.glow, UDim2.fromScale(0.92, 0.92), Vector2.new(480, 330))
+	closedCard = LogKit.popup(
+		gui,
+		"RevengeClosed",
+		Theme.color.info,
+		UDim2.fromScale(0.92, 0.92),
+		Vector2.new(480, 330),
+		Strings.ribbonClosed
+	)
 	local face = LogKit.avatar(closedCard, "??", COLOR.line, 52)
 	face.Position = UDim2.fromOffset(16, 18)
 	closedAvatar = face:FindFirstChildOfClass("TextLabel") :: TextLabel
@@ -275,6 +305,7 @@ local function buildClosed(gui: ScreenGui)
 	x.Activated:Connect(function()
 		closedCard.Visible = false
 	end)
+	PadNav.register(closedCard)
 
 	closedBody = Theme.bodyText(closedCard, Theme.type.body, COLOR.inkDim)
 	closedBody.TextWrapped = true
@@ -308,6 +339,16 @@ function RevengeController.start()
 
 	RaidApi.revengeStatus:Connect(applyStatus)
 	RaidApi.raidStarted:Connect(close)
+	RaidApi.raidEnded:Connect(function(ended: any)
+		local token = tokenByRaid[ended.raidId]
+		if token == nil then
+			return
+		end
+		tokenByRaid[ended.raidId] = nil
+		if ended.escaped == true or ended.pending == true then
+			RaidApi.noteRevengeClosed(token, "Taken")
+		end
+	end)
 end
 
 return RevengeController

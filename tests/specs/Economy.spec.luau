@@ -53,6 +53,10 @@ tests["accrue ignores time going backwards"] = function()
 	local p = fixtures.veteran(1, NOW)
 	fixtures.give(p, fixtures.critter("a", "dusk_mouse"))
 	expect.eq(Economy.accrue(p, NOW - 50), 0, "no negative income")
+	expect.eq(p.stored, 0, "stored unchanged")
+	expect.eq(p.storedUpdatedAt, NOW, "timestamp unchanged")
+	Economy.accrue(p, NOW + 10)
+	expect.truthy(p.stored > 0, "a later forward accrue pays from the original timestamp")
 end
 
 tests["collect banks whole Glow and keeps the fraction"] = function()
@@ -134,6 +138,75 @@ tests["rebirth resets Glow and level, keeps critters, unseats overflow pads"] = 
 	expect.eq(p.vaultSlots, 2)
 	expect.eq(p.critters["low"].placement, "Pad", "pad 2 still exists")
 	expect.eq(p.critters["high"].placement, "Inventory", "pad 25 no longer exists")
+end
+
+tests["rebirth is refused while any critter is locked, and changes nothing"] = function()
+	local p = fixtures.veteran(1, NOW)
+	p.denLevel = Config.Economy.maxDenLevel
+	p.glow = 1_000
+	fixtures.give(p, fixtures.critter("a", "dusk_mouse", "Pad", 2))
+	fixtures.give(p, fixtures.critter("b", "storm_hare", "Pad", 3))
+	local ok, reason = Economy.applyRebirth(p, NOW, function(uid: string): boolean
+		return uid == "b"
+	end)
+	expect.falsy(ok, "refused")
+	expect.truthy(reason, "with a reason")
+	expect.eq(p.rebirths, 0)
+	expect.eq(p.glow, 1_000)
+	expect.eq(p.denLevel, Config.Economy.maxDenLevel)
+	expect.truthy(
+		Economy.applyRebirth(p, NOW, function(_uid: string): boolean
+			return false
+		end),
+		"nothing locked"
+	)
+end
+
+tests["a second rebirth request right after the first is refused and changes nothing"] = function()
+	local p = fixtures.veteran(1, NOW)
+	p.denLevel = Config.Economy.maxDenLevel
+	fixtures.give(p, fixtures.critter("a", "storm_hare", "Pad", 2))
+	expect.truthy(Economy.applyRebirth(p, NOW), "first")
+	local ok, reason = Economy.applyRebirth(p, NOW)
+	expect.falsy(ok, "den level 1 is not eligible")
+	expect.eq(reason, "not eligible")
+	expect.eq(p.rebirths, 1, "counted once")
+	expect.eq(p.vaultSlots, 2, "one slot gained once")
+end
+
+tests["rebirth is refused below max level or without a Legendary, and changes nothing"] = function()
+	local p = fixtures.veteran(1, NOW)
+	p.denLevel = Config.Economy.maxDenLevel - 1
+	p.glow = 500
+	fixtures.give(p, fixtures.critter("a", "storm_hare", "Pad", 2))
+	expect.falsy(Economy.applyRebirth(p, NOW), "level 49")
+	p.denLevel = Config.Economy.maxDenLevel
+	p.critters["a"] = nil
+	fixtures.give(p, fixtures.critter("c", "dusk_mouse", "Pad", 2))
+	expect.falsy(Economy.applyRebirth(p, NOW), "no Legendary")
+	expect.eq(p.glow, 500)
+	expect.eq(p.rebirths, 0)
+end
+
+tests["rebirth refusal text is plain and chosen by the reason, never the client"] = function()
+	expect.eq(Economy.rebirthRefusal("a critter is locked"), "Wait until your critters are home")
+	local text = Economy.rebirthRefusal("not eligible")
+	expect.truthy(string.find(text, tostring(Config.Economy.maxDenLevel), 1, true), "names the level")
+	expect.eq(Economy.rebirthRefusal(nil), text, "unknown reads as not eligible")
+end
+
+tests["DenState publishes rebirth eligibility and the next multiplier"] = function()
+	local p = fixtures.veteran(1, NOW)
+	p.denLevel = Config.Economy.maxDenLevel
+	expect.falsy(Economy.denState(p).canRebirth, "no Legendary")
+	fixtures.give(p, fixtures.critter("a", "storm_hare", "Pad", 2))
+	local state = Economy.denState(p)
+	expect.truthy(state.canRebirth, "eligible")
+	expect.eq(state.nextRebirthMultiplier, Economy.rebirthMultiplier(1), "x1.5 first")
+	expect.truthy(Economy.applyRebirth(p, NOW))
+	state = Economy.denState(p)
+	expect.falsy(state.canRebirth, "back at level 1")
+	expect.eq(state.nextRebirthMultiplier, Economy.rebirthMultiplier(2), "x2.0 next")
 end
 
 -- P0.4: capped egg rolls, placement, upgrades, egg purchases, DenState ------------------------
@@ -434,6 +507,14 @@ tests["upgrading spends banked Glow and accrues at the old level first"] = funct
 	p.denLevel = Config.Economy.maxDenLevel
 	p.glow = math.huge
 	expect.falsy(Economy.upgradeDen(p, NOW + 5), "max level")
+end
+
+tests["upgrading refuses NaN Glow"] = function()
+	local p = fixtures.veteran(1, NOW)
+	p.denLevel = 1
+	p.glow = 0 / 0
+	expect.falsy(Economy.upgradeDen(p, NOW + 5), "NaN is not enough")
+	expect.eq(p.denLevel, 1)
 end
 
 tests["a player with nothing gets a free rescue egg, and only then"] = function()
@@ -1099,6 +1180,61 @@ tests["storageFillRaw is stored over the cap, unclamped, and 0 for an empty den 
 	expect.eq(Economy.storageFillRaw(p), 0, "NaN")
 	p.stored = -3
 	expect.eq(Economy.storageFillRaw(p), 0, "negative")
+end
+
+-- Refusal reasons (review 11 should-fix 1): built server-side, the client shows them as sent ----
+
+tests["denUpgradeRefusal says how much more Glow, rounded up, and nil when affordable"] = function()
+	local p = fixtures.veteran(1, NOW)
+	local cost = Economy.upgradeCost(p.denLevel) :: number
+	p.glow = cost - 49.5
+	expect.eq(Economy.denUpgradeRefusal(p), "Need 50 more Glow", "short by 49.5 rounds up")
+	p.glow = cost
+	expect.eq(Economy.denUpgradeRefusal(p), nil, "exactly enough")
+end
+
+tests["denUpgradeRefusal says Max level at the cap"] = function()
+	local p = fixtures.veteran(1, NOW)
+	p.denLevel = Config.Economy.maxDenLevel
+	expect.eq(Economy.denUpgradeRefusal(p), "Max level", "max")
+end
+
+tests["gearRefusal covers short Glow, max level, switched off and unknown ids"] = function()
+	local p = fixtures.veteran(1, NOW)
+	local shop = gearShop()
+	local price = Config.Gear.items.smoke.price
+	p.glow = price - 10
+	expect.eq(Economy.gearRefusal(p, "smoke", shop), "Need 10 more Glow", "short")
+	p.glow = price
+	expect.eq(Economy.gearRefusal(p, "smoke", shop), nil, "affordable")
+	expect.eq(
+		Economy.gearRefusal(p, "smoke", gearShop({ enabled = false, items = Config.Gear.items })),
+		"Not available right now",
+		"switched off"
+	)
+	expect.eq(Economy.gearRefusal(p, "nope", shop), "Not available right now", "unknown")
+	Profile.setGearLevel(p, "smoke", Config.Gear.maxLevel)
+	expect.eq(Economy.gearRefusal(p, "smoke", shop), "Max level", "max")
+end
+
+tests["a live purchases flip accrues first at the old setting: 100 s boosted then 100 s at factor 1"] = function()
+	local p = fixtures.veteran(1, NOW)
+	fixtures.give(p, fixtures.critter("a", "dusk_mouse")) -- 1 Glow/s
+	local on = { purchasesEnabled = true, vipBoostsOffline = false }
+	local off = { purchasesEnabled = false, vipBoostsOffline = false }
+	local state = Economy.newGlowFactorState()
+	Economy.accrueBoosted(state, p, NOW, on) -- the join
+	Economy.changeGlowInputs(state, p, NOW, { vip = true, paidRandomRestricted = false }, on)
+	local factor = 1 + Config.Boosts.vipGlowBonus
+	p.stored = 0
+	p.storedUpdatedAt = NOW
+	local first = Economy.accrueBoosted(state, p, NOW + 100, on)
+	expect.near(first, 100 * factor, 1e-6, "first 100 s boosted")
+	-- The flip (IncomeService.onPurchasesFlag accrues at the old setting first, then swaps; this
+	-- checks the economy maths only, not that wiring).
+	local second = Economy.accrueBoosted(state, p, NOW + 200, off)
+	expect.near(second, 100, 1e-6, "next 100 s at 1")
+	expect.near(p.stored, 100 * factor + 100, 1e-6, "total")
 end
 
 return tests

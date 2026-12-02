@@ -49,6 +49,20 @@ tests["prepare stamps a brand-new save with the player and the load time"] = fun
 	expect.eq(p.lossDay, math.floor(NOW / 86400))
 end
 
+tests["prepare repairs a corrupt storedUpdatedAt, stored or glow (review 03 nit 1)"] = function()
+	local saved: any = Profile.new(42, NOW - 1000)
+	saved.storedUpdatedAt = 0 / 0
+	saved.stored = math.huge
+	saved.glow = -5
+	local p = Profile.prepare(saved, 42, NOW)
+	expect.eq(p.storedUpdatedAt, NOW, "timestamp reset to now")
+	expect.eq(p.stored, 0, "stored reset")
+	expect.eq(p.glow, 0, "glow reset")
+	local missing: any = Profile.new(42, NOW - 1000)
+	missing.storedUpdatedAt = nil
+	expect.eq(Profile.prepare(missing, 42, NOW).storedUpdatedAt, NOW, "missing timestamp reset")
+end
+
 tests["prepare keeps a returning player's history"] = function()
 	local saved: any = Profile.new(42, NOW - 1000)
 	saved.glow = 500

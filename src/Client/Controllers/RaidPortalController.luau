@@ -25,6 +25,8 @@ local HudLayout = require(Hud:WaitForChild("HudLayout"))
 local RevengeController = require(script.Parent:WaitForChild("RevengeController")) :: any
 
 local Theme = Ui.theme
+local PadNav = require(script.Parent.Parent:WaitForChild("Ui"):WaitForChild("PadNav"))
+local PanelFit = require(script.Parent.Parent:WaitForChild("Ui"):WaitForChild("PanelFit"))
 local C = Theme.color
 
 local RaidPortalController = {}
@@ -35,7 +37,7 @@ local message: TextLabel
 local openButton: TextButton
 local busy = false
 local desktop = false
-local shown: { any } = {} -- targets on screen, in card order (keys 1-3)
+local shown: { any } = {} -- targets on screen, in card order (Enter raids the first)
 local inRaid = false
 local REFRESH_GAP = 4 -- seconds between explicit refreshes (GetRaidTargets: 3 per 10 s)
 local lastRefresh = -math.huge
@@ -68,7 +70,7 @@ local function tryRaid(target: any)
 		if start then
 			close()
 		else
-			Toast.show(Strings.portalRefused)
+			Toast.show((Strings :: any)[RaidMath.refuseKey(RaidApi.lastRefusal)])
 		end
 	end)
 end
@@ -129,13 +131,9 @@ local function addRow(target: any, order: number)
 	if isRevenge then
 		local tag = Theme.chip(card, "RevengeTag", Strings.revengeTag, C.revenge, C.onAccent)
 		tag.AnchorPoint = Vector2.new(1, 0)
-		tag.Size = UDim2.fromOffset(72, 20)
-		tag.Position = UDim2.new(1, -Theme.space.s2, 0, Theme.space.s2 + 22)
-	end
-
-	if desktop then
-		local cap = Ui.keycap(card, tostring(order))
-		cap.Position = UDim2.fromOffset(-10, -12)
+		tag.AnchorPoint = Vector2.new(0, 0)
+		tag.Size = UDim2.fromOffset(84, 20)
+		tag.Position = UDim2.fromOffset(Theme.space.s2, 86)
 	end
 
 	local go = Theme.button(
@@ -182,6 +180,7 @@ local function open()
 	if portal.Visible then
 		return -- already open: its list is current until the player asks again
 	end
+	(require(script.Parent:WaitForChild("MenuController")) :: any).close() -- one panel at a time
 	portal.Visible = true
 	lastRefresh = os.clock()
 	refresh(false)
@@ -191,18 +190,28 @@ function RaidPortalController.open()
 	open()
 end
 
+-- The Raid key (2): closes the portal when it is open, else opens it.
+function RaidPortalController.toggle()
+	if portal.Visible then
+		close()
+	else
+		open()
+	end
+end
+
 function RaidPortalController.start()
 	local gui = Ui.screenGui("RaidPortal", 3, Players.LocalPlayer:WaitForChild("PlayerGui"))
-	desktop = HudLayout.mode(UserInputService.TouchEnabled, UserInputService.KeyboardEnabled) == "desktop"
+	desktop = HudLayout.mode(Theme.touchEnabled(), Theme.keyboardEnabled()) == "desktop"
 
-	-- Left edge, vertically centered: out of the thumbstick zone (bottom-left), the Glow panel
-	-- (top-left) and the den chip. On PC the hotbar's slot 3 opens the portal, so no button.
-	openButton = Theme.button(gui, "OpenPortal", Strings.raid, C.go, UDim2.fromOffset(84, 52))
-	openButton.Position = UDim2.new(0, 10, 0.5, -64)
-	openButton.Visible = not desktop
+	-- First button in the left-edge menu stack (MenuController owns the layout): the featured
+	-- Raid verb, on every input (PC keys 1-5 still work).
+	local menu = require(script.Parent:WaitForChild("MenuController")) :: any
+	openButton = menu.stackButton("Raid", Strings.raid)
 
-	portal = Theme.panel(gui, "Portal", UDim2.fromScale(0.92, 0.92), UDim2.fromScale(0.5, 0.5))
+	portal = Theme.panel(gui, "Portal", UDim2.fromScale(0.66, 0.86), UDim2.fromScale(0.58, 0.5))
+	PadNav.register(portal, close, true)
 	portal.AnchorPoint = Vector2.new(0.5, 0.5)
+	PanelFit.bind(portal) -- clear of the touch jump button
 	portal.Visible = false
 	local rim = portal:FindFirstChildOfClass("UIStroke")
 	if rim then
@@ -229,9 +238,9 @@ function RaidPortalController.start()
 	sub.Position = UDim2.fromOffset(Theme.space.s3, 50)
 	sub.TextXAlignment = Enum.TextXAlignment.Left
 
-	local x = Theme.button(portal, "Close", "X", C.gold, UDim2.fromOffset(Theme.size.tapMin, Theme.size.tapMin))
-	x.AnchorPoint = Vector2.new(1, 0)
-	x.Position = UDim2.new(1, -Theme.space.s2, 0, Theme.space.s2)
+	local x = Theme.closeX(portal)
+	x.ZIndex = 12
+	x.Position = UDim2.new(1, -28, 0, 28) -- inside the corner
 	x.Activated:Connect(close)
 
 	local again =
@@ -261,16 +270,19 @@ function RaidPortalController.start()
 	layout.Parent = list
 
 	message = Theme.bodyText(portal, Theme.type.body, C.gold)
-	message.Size = UDim2.new(1, -20, 0, 26)
-	message.Position = UDim2.new(0, 10, 0.5, 0)
+	message.TextScaled = false
+	message.TextSize = Theme.type.body
+	message.TextWrapped = true
+	message.Size = UDim2.new(1, -40, 0, 70)
+	message.Position = UDim2.new(0, 20, 0.5, -20)
 	message.Visible = false
 
 	openButton.Activated:Connect(open)
 
-	-- PC keys while the portal is open: 1-3 raid that card, Enter raids the first, Esc closes.
+	-- PC keys while the portal is open: Enter raids the first card, Esc closes. The digits are panel
+	-- keys (2 toggles this portal, 3 opens the Shop), so they no longer pick a card.
 	if desktop then
-		local KEYS =
-			{ [Enum.KeyCode.One] = 1, [Enum.KeyCode.Two] = 2, [Enum.KeyCode.Three] = 3, [Enum.KeyCode.Return] = 1 }
+		local KEYS = { [Enum.KeyCode.Return] = 1 }
 		UserInputService.InputBegan:Connect(function(input: InputObject, processed: boolean)
 			if processed or not portal.Visible then
 				return
@@ -294,7 +306,7 @@ function RaidPortalController.start()
 	end)
 	RaidApi.raidEnded:Connect(function()
 		inRaid = false
-		openButton.Visible = not desktop
+		openButton.Visible = true
 	end)
 end
 

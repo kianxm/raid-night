@@ -29,8 +29,10 @@
 	                                 own PlayerRemoving handler calls it too, so a player whose lock
 	                                 was lost mid-session still gets one.
 
-	Budget: Analytics.take per player (a burst of 20, 15 a minute) keeps the server under Roblox's
-	experience-wide rate limit; session_end and purchase skip it. A dropped event only counts.
+	Budget: Analytics.take per player keeps the server under Roblox's experience-wide rate limit:
+	events and funnel steps a burst of 20 and 15 a minute, economy events their own bucket (10 and
+	5 a minute); session_end and purchase skip both. A dropped event only counts (droppedCount);
+	an event for a player not in this server counts apart (noPlayerCount).
 
 	Studio: nothing is sent unless the ServerStorage attribute StudioAnalyticsLog is true; then
 	every accepted call is also printed ("[Analytics] ..."), which is how a playtest checks the
@@ -67,6 +69,8 @@ type Session = {
 	joinedAt: number,
 	counts: Analytics.SessionCounts,
 	budget: Analytics.Budget,
+	economyBudget: Analytics.Budget, -- economy events draw here, never from `budget`
+	player: Player?, -- the Player sessionStarted opened this for; a stale Player's removal must not end a newer session
 	started: boolean, -- opened by sessionStarted (a loaded profile); only these log session_end
 	onboarding: boolean, -- the account is in the onboarding funnel's window
 	funnelDone: { [string]: true }, -- onboarding steps already logged this session
@@ -74,7 +78,8 @@ type Session = {
 }
 
 local sessions: { [number]: Session } = {}
-local dropped = 0
+local dropped = 0 -- spent budget
+local noPlayer = 0 -- no Player in this server to log on (not a budget drop)
 
 -- Studio sends nothing unless asked; a published server always sends.
 local function sending(): (boolean, boolean)
@@ -92,6 +97,8 @@ local function sessionFor(userId: number): Session
 			joinedAt = os.time(),
 			counts = { raids = 0, steals = 0 },
 			budget = Analytics.newBudget(os.clock()),
+			economyBudget = Analytics.newEconomyBudget(os.clock()),
+			player = nil,
 			started = false,
 			onboarding = false,
 			funnelDone = {},
@@ -104,7 +111,11 @@ end
 
 local function playerOf(who: any): Player?
 	if typeof(who) == "Instance" and who:IsA("Player") then
-		return who :: Player
+		-- A Player no longer under Players (leaving: PlayerRemoving at shutdown can already see a nil
+		-- Parent) is accepted only while their session is still open, so session_end can log but
+		-- nothing reopens a session after the player left.
+		local player = who :: Player
+		return if Analytics.acceptPlayer(player.Parent == Players, sessions[player.UserId] ~= nil) then player else nil
 	elseif type(who) == "number" then
 		return Players:GetPlayerByUserId(who)
 	end
@@ -127,8 +138,9 @@ local function send(description: string, call: () -> ()): boolean
 	return ok
 end
 
-local function allowed(session: Session, essential: boolean?): boolean
-	if essential or Analytics.take(session.budget, os.clock()) then
+local function allowed(session: Session, essential: boolean?, economy: boolean?): boolean
+	local budget = if economy then session.economyBudget else session.budget
+	if essential or Analytics.take(budget, os.clock()) then
 		return true
 	end
 	dropped += 1
@@ -175,6 +187,7 @@ function AnalyticsService.track(who: Player | number, event: string, fields: { [
 		end
 		local player = playerOf(who)
 		if player == nil then
+			noPlayer += 1
 			return false -- not in this server: Roblox analytics need the Player
 		end
 		local session = sessionFor(player.UserId)
@@ -216,6 +229,7 @@ function AnalyticsService.step(who: Player | number, funnel: string, stepName: s
 		end
 		local player = playerOf(who)
 		if player == nil then
+			noPlayer += 1
 			return false
 		end
 		local session = sessionFor(player.UserId)
@@ -239,9 +253,10 @@ function AnalyticsService.economy(who: Player | number, flowId: string, amount: 
 		end
 		local player = playerOf(who)
 		if player == nil then
+			noPlayer += 1
 			return false
 		end
-		if not allowed(sessionFor(player.UserId)) then
+		if not allowed(sessionFor(player.UserId), false, true) then
 			return false
 		end
 		local flowType = if spec.flow == "Source"
@@ -282,6 +297,7 @@ function AnalyticsService.sessionStarted(player: Player, profile: PlayerProfile,
 		local session = sessionFor(player.UserId)
 		session.joinedAt = now
 		session.started = true
+		session.player = player
 		session.onboarding = Analytics.inOnboardingWindow(profile.createdAt, now)
 		local join = Analytics.funnelStep("Onboarding", "Join")
 		if join and session.onboarding then
@@ -299,26 +315,69 @@ end
 -- first), and whichever runs second finds nothing.
 function AnalyticsService.sessionEnded(player: Player, now: number)
 	local session = sessions[player.UserId]
-	if session == nil then
-		return
+	if session == nil or (session.player ~= nil and session.player ~= player) then
+		return -- nothing open, or it belongs to a newer Player object for this user
 	end
+	sessions[player.UserId] = nil -- forget first: a failure below must not leave it behind
 	if session.started then
-		AnalyticsService.track(player, "session_end", {
-			sessionSeconds = math.max(0, now - session.joinedAt),
-			raids = session.counts.raids,
-			steals = session.counts.steals,
-		})
+		local ok, err = pcall(function()
+			local seconds = if type(now) == "number" and now == now then math.max(0, now - session.joinedAt) else 0
+			sessions[player.UserId] = session -- track() reads the session
+			AnalyticsService.track(player, "session_end", {
+				sessionSeconds = seconds,
+				raids = session.counts.raids,
+				steals = session.counts.steals,
+			})
+		end)
+		sessions[player.UserId] = nil
+		if not ok then
+			warn(`[Analytics] sessionEnded {player.UserId} errored: {err}`)
+		end
 	end
-	sessions[player.UserId] = nil
 end
 
 Players.PlayerRemoving:Connect(function(player: Player)
 	AnalyticsService.sessionEnded(player, os.time())
+	-- An event tracked later in this same removal (a raid ending on leave) would reopen the
+	-- session; drop whatever is there once the removal has finished.
+	local userId = player.UserId
+	task.defer(function()
+		if Players:GetPlayerByUserId(userId) == nil then
+			sessions[userId] = nil
+		end
+	end)
 end)
 
 -- Studio playtests: how many events the budget dropped this server.
 function AnalyticsService.droppedCount(): number
 	return dropped
 end
+
+-- Events (any kind) that named a player not in this server, so nothing could be logged.
+function AnalyticsService.noPlayerCount(): number
+	return noPlayer
+end
+
+-- Studio only: ServerStorage.AnalyticsTestHook (BindableFunction). H:Invoke("state") returns the
+-- drop counters and open sessions as text. Reads only; nothing is sent anywhere.
+local function installTestHook()
+	if not RunService:IsStudio() then
+		return
+	end
+	local bindable = Instance.new("BindableFunction")
+	bindable.Name = "AnalyticsTestHook"
+	bindable.OnInvoke = function(command: any): string
+		if command ~= "state" then
+			return 'error: unknown command (try "state")'
+		end
+		local open = 0
+		for _ in sessions do
+			open += 1
+		end
+		return `dropped {dropped} noPlayer {noPlayer} openSessions {open}`
+	end
+	bindable.Parent = ServerStorage
+end
+installTestHook()
 
 return AnalyticsService

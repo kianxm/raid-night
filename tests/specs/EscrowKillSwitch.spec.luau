@@ -146,8 +146,93 @@ tests["EscrowService reads Config.Flags only inside canStartTransfer"] = functio
 	expect.truthy(first and last, "canStartTransfer found")
 	local inside = string.sub(code, first :: number, last :: number)
 	local outside = string.sub(code, 1, (first :: number) - 1) .. string.sub(code, (last :: number) + 1)
-	expect.truthy(string.find(inside, "Config.Flags", 1, true), "canStartTransfer reads Config.Flags")
+	expect.truthy(string.find(inside, "StudioFlags.killSwitches()", 1, true), "canStartTransfer reads the switches")
+	outside = string.gsub(outside, "local StudioFlags = require[^\n]*\n", "")
 	expect.falsy(string.find(outside, "Flags", 1, true), "no other code reads a flag (recovery never does)")
+end
+
+-- A flip at every step: the kill switches go off from inside the drive's own checkpoint hook.
+tests["switching everything off inside advance or recover at each step still ends Committed"] = function()
+	local function world()
+		local profiles: { [number]: PlayerProfile } = {}
+		local records: { [string]: EscrowRecord } = {}
+		local store: Escrow.Store = {
+			loadRecord = function(raidId)
+				local r = records[raidId]
+				return if r then deepCopy(r) else nil
+			end,
+			saveRecord = function(record)
+				local ok, why = Escrow.canReplace(records[record.raidId], record)
+				assert(ok, why)
+				records[record.raidId] = deepCopy(record)
+			end,
+			loadProfile = function(userId)
+				return deepCopy(profiles[userId])
+			end,
+			saveProfile = function(profile)
+				profiles[profile.userId] = deepCopy(profile)
+			end,
+			saveProfileWithoutEntry = function(profile, raidId)
+				profiles[profile.userId] = deepCopy(profile)
+			end,
+		}
+		local raider, defender = fixtures.veteran(1, NOW), fixtures.veteran(2, NOW)
+		fixtures.give(defender, fixtures.critter("fox", "crescent_fox", "Pad", 1))
+		fixtures.give(defender, fixtures.critter("king", "king_bandit", "Pad", 2))
+		defender.stored = 1000
+		profiles[1], profiles[2] = raider, defender
+		return profiles, records, store
+	end
+	local function everyone(_userId: number): boolean
+		return true
+	end
+
+	for _, kind in { "Live", "Async" } do
+		-- First run: learn the checkpoint names, in order.
+		local names: { string } = {}
+		do
+			local _, records, store = world()
+			store.saveRecord(Escrow.create("learn", 1, 2, "fox", 100, false, NOW, kind))
+			-- advance and recover take no flags, so this proves the flag-free design; a flag read added
+			-- later is caught by the source guard further down, not by this loop.
+			local hook = function(name: string)
+				table.insert(names, name)
+			end
+			if kind == "Live" then
+				Escrow.advance("learn", store, NOW, hook)
+			else
+				Escrow.recover("learn", store, NOW, everyone, hook)
+			end
+			expect.eq(records["learn"].state, "Committed", `{kind} learn run`)
+		end
+		expect.truthy(#names > 3, `{kind}: checkpoints seen`)
+
+		for _, flipAt in names do
+			local profiles, records, store = world()
+			local before = profiles[1].glow + profiles[1].stored + profiles[2].glow + profiles[2].stored
+			local flags = { raids = true, asyncRaids = true }
+			store.saveRecord(Escrow.create("flip", 1, 2, "fox", 100, false, NOW, kind))
+			local hook = function(name: string)
+				if name == flipAt then
+					flags.raids, flags.asyncRaids = false, false
+				end
+			end
+			if kind == "Live" then
+				Escrow.advance("flip", store, NOW, hook)
+			else
+				Escrow.recover("flip", store, NOW, everyone, hook)
+			end
+			local label = `{kind} flip at {flipAt}`
+			expect.falsy(Escrow.canStartTransfer(flags, kind), `{label}: new transfers refused`)
+			expect.eq(records["flip"].state, "Committed", `{label}: still committed`)
+			expect.truthy(
+				profiles[1].critters["fox"] ~= nil and profiles[2].critters["fox"] == nil,
+				`{label}: one place`
+			)
+			local after = profiles[1].glow + profiles[1].stored + profiles[2].glow + profiles[2].stored
+			expect.eq(after, before, `{label}: Glow conserved`)
+		end
+	end
 end
 
 return tests

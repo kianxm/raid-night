@@ -169,6 +169,26 @@ function SnapshotService.setBlocked(userId: number, list: { number })
 	blocks[userId] = list
 end
 
+-- Studio + Memory only (the MatchmakingService test hook): forget one session block report.
+function SnapshotService.clearBlockedTest(userId: number)
+	if RunService:IsStudio() and storage() == "Memory" then
+		blocks[userId] = nil
+	end
+end
+
+-- Studio + Memory only: store the caller's OWN snapshot with this block list and no listener run
+-- (the real user is not a test id, so saveTest refuses it).
+function SnapshotService.saveOwnBlockedTest(profile: PlayerProfile, list: { number }): boolean
+	if not RunService:IsStudio() or storage() ~= "Memory" then
+		return false
+	end
+	local snapshot = Matchmaking.buildSnapshot(table.clone(profile), os.time())
+	snapshot.blockedUserIds = list
+	memory[profile.userId] = snapshot
+	cache[profile.userId] = { at = os.clock(), value = snapshot }
+	return true
+end
+
 function SnapshotService.onSaved(fn: Listener)
 	table.insert(listeners, fn)
 end

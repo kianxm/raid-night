@@ -150,6 +150,39 @@ tests["raid lock: one raider per defender, retries are idempotent, release only 
 	expect.truthy(Matchmaking.lockAfterAcquire(released, 2, "raidB"), "a released lock is free")
 end
 
+tests["raid lock: the shield rides in the released value and refuses a normal raid on any server"] = function()
+	local NOW = 1_800_000_000
+	local lock = Matchmaking.lockAfterAcquire(nil, 1, "raidA")
+	local shield = NOW + 3600
+	local released = Matchmaking.lockAfterRelease(lock, "raidA", shield) :: any
+	expect.eq(released.shieldUntil, shield)
+	expect.truthy(released.released)
+	local refused, why = Matchmaking.lockCheck(released, 2, "raidB", false, NOW)
+	expect.eq(refused, nil, "shielded den refused")
+	expect.eq(why, "Shielded")
+	expect.truthy(Matchmaking.lockCheck(released, 2, "raidB", true, NOW), "revenge ignores the shield")
+	expect.truthy(Matchmaking.lockCheck(released, 2, "raidB", false, shield), "the shield has ended")
+	local taken = Matchmaking.lockCheck(released, 2, "raidB", true, NOW) :: any
+	expect.eq(taken.shieldUntil, shield, "a revenge raid's lock keeps the shield")
+	local again = Matchmaking.lockAfterRelease(taken, "raidB", nil) :: any
+	expect.eq(again.shieldUntil, shield, "a release with no new shield keeps it")
+	local longer = Matchmaking.lockAfterRelease(taken, "raidB", shield + 100) :: any
+	expect.eq(longer.shieldUntil, shield + 100, "never lowered, raised when later")
+	local _, busy = Matchmaking.lockCheck(lock, 2, "raidB", false, NOW)
+	expect.eq(busy, "Locked", "held by another raid")
+	expect.eq(select(2, Matchmaking.lockCheck("garbage", 2, "raidB", true, NOW)), "Locked", "unreadable fails closed")
+	local ours = Matchmaking.lockCheck(lock, 1, "raidA", false, NOW) :: any
+	expect.eq(ours.raidId, "raidA", "refresh by the holder")
+	expect.eq(Matchmaking.lockAfterRelease(released, "raidA", shield), nil, "release is still a no-op twice")
+end
+
+tests["releaseTtl keeps the value for the shield's remaining time, at least the minimum"] = function()
+	expect.eq(Matchmaking.releaseTtl(nil, 1000, 10), 10)
+	expect.eq(Matchmaking.releaseTtl(1005, 1000, 10), 10, "short shield: the minimum")
+	expect.eq(Matchmaking.releaseTtl(1000 + 14400, 1000, 10), 14400)
+	expect.eq(Matchmaking.releaseTtl(0 / 0, 1000, 10), 10, "NaN ignored")
+end
+
 tests["cleanBlockList accepts only distinct positive whole userIds within the cap"] = function()
 	local list = Matchmaking.cleanBlockList({ 5, 3, 5, 9 }) :: { number }
 	expect.eq(#list, 3)
@@ -311,6 +344,71 @@ tests["raid_portal_opened fields count the rows and flag any revenge row (schema
 		local payload, why = Analytics.encode("raid_portal_opened", fields)
 		expect.truthy(payload ~= nil, `Analytics schema accepts the fields: {why}`)
 	end
+end
+
+tests["live revenge ignores the target's block list but honours the revenger's own"] = function()
+	local raider = fixtures.veteran(1, NOW)
+	raider.revengeTokens.r = token("r", 50, NOW + HOUR)
+	-- The target (the original raider) blocking the revenger changes nothing.
+	local got, why = Matchmaking.liveRevengeToken(raider, "r", Matchmaking.revengeBlockSet(50, false), NOW)
+	expect.truthy(got, `refused: {why}`)
+	-- The revenger's own block still refuses.
+	got, why = Matchmaking.liveRevengeToken(raider, "r", Matchmaking.revengeBlockSet(50, true), NOW)
+	expect.eq(got, nil)
+	expect.eq(why, "Unavailable")
+	-- A spent token (gone from the profile) and the pair limit still refuse.
+	got, why = Matchmaking.liveRevengeToken(raider, "gone", Matchmaking.revengeBlockSet(50, false), NOW)
+	expect.eq(why, "NoToken")
+	raider.pairRaidsToday["50"] = Config.Limits.maxRaidsPerPairPerDay
+	got, why = Matchmaking.liveRevengeToken(raider, "r", Matchmaking.revengeBlockSet(50, false), NOW)
+	expect.eq(why, "PairLimit")
+	-- A normal (non-revenge) pick is still refused by the target's snapshot list.
+	expect.truthy(Matchmaking.snapshotBlocks({ blockedUserIds = { 1 } } :: any, 1))
+end
+
+tests["ownBlockList: session wins, else last snapshot, unreadable is unknown"] = function()
+	local snap = { blockedUserIds = { 7 } } :: any
+	expect.eq(#(Matchmaking.ownBlockList({}, snap) :: { number }), 0, "an empty session report wins")
+	expect.eq((Matchmaking.ownBlockList({ 3 }, nil) :: { number })[1], 3, "session without a read")
+	local fromSnap = Matchmaking.ownBlockList(nil, snap) :: { number }
+	expect.eq(#fromSnap, 1)
+	expect.eq(fromSnap[1], 7)
+	expect.eq(#(Matchmaking.ownBlockList(nil, false) :: { number }), 0, "no snapshot saved")
+	expect.eq(#(Matchmaking.ownBlockList(nil, {} :: any) :: { number }), 0, "no list field")
+	expect.eq(Matchmaking.ownBlockList(nil, nil), nil, "unreadable")
+end
+
+tests["a revenge that takes over a released, shielded lock carries the shield through a non-escape end"] = function()
+	local NOW = 1_800_000_000
+	local shield = NOW + 3600
+	-- Raid A escaped and released the lock with the defender's shield; B (a revenge) then takes it over.
+	local released = Matchmaking.lockAfterRelease(
+		{ raiderUserId = 1, raidId = "raidA", shieldUntil = shield } :: any,
+		"raidA",
+		shield
+	)
+	local taken = Matchmaking.lockCheck(released, 2, "raidB", true, NOW + 10) :: any
+	expect.eq(taken.shieldUntil, shield, "the revenge acquire carries the released shield")
+	local acquired = Matchmaking.lockAfterAcquire(released, 2, "raidB") :: any
+	local after = Matchmaking.lockAfterRelease(acquired, "raidB", taken.shieldUntil) :: any
+	expect.eq(after.shieldUntil, shield, "a non-escape end keeps it")
+end
+
+tests["a revenge raid that ends without escaping leaves the shield in RaidLocks for its remaining time"] = function()
+	local NOW = 1_800_000_000
+	local shield = NOW + 3600
+	local released = Matchmaking.lockAfterRelease(nil, "raidA", shield)
+	expect.eq(released, nil)
+	local held = { raiderUserId = 1, raidId = "raidA", shieldUntil = shield }
+	local revenge = Matchmaking.lockCheck(held, 1, "raidA", true, NOW) :: any
+	expect.eq(revenge.shieldUntil, shield, "acquire carries the shield")
+	-- Non-escape end: AsyncRaid releases with the carried shield, no outcome.
+	local after = Matchmaking.lockAfterRelease(revenge, "raidA", revenge.shieldUntil) :: any
+	expect.eq(after.shieldUntil, shield)
+	expect.eq(Matchmaking.releaseTtl(revenge.shieldUntil, NOW, 10), 3600, "TTL = the shield's remaining time")
+	local refused, why = Matchmaking.lockCheck(after, 2, "raidB", false, NOW + 60)
+	expect.eq(refused, nil)
+	expect.eq(why, "Shielded", "a normal raider still cannot start")
 end
 
 return tests

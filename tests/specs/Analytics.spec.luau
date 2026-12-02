@@ -5,6 +5,7 @@ local expect = require("../lib/expect")
 local rng = require("../lib/rng")
 local source = require("../lib/source")
 local Analytics = require("../../src/Shared/Analytics")
+local Config = require("../../src/Shared/Config")
 local CritterCatalog = require("../../src/Shared/CritterCatalog")
 local Profile = require("../../src/Shared/Profile")
 
@@ -22,13 +23,17 @@ local EXAMPLES: { [string]: { [string]: any } } = {
 	raided_offline = { tierLost = "None", glowLost = 30, revenge = false, attributedTo = "Raider" },
 	raid_log_opened = { entriesSinceLastVisit = 3 },
 	revenge_started = { hoursSinceRaided = 5.5, fromNotification = true, mode = "Async" },
-	notification_sent = { category = "revenge", result = "Sent" },
+	notification_sent = { category = "revenge", result = "Sent", attributedTo = "Raider" },
 	notification_join = { category = "revenge" },
 	optin_prompted = { trigger = "FirstSuccessfulRaid" },
 	optin_result = { accepted = false },
-	purchase = { product = "VipPass", price = 399 },
+	purchase = { product = "vip", price = 399 },
+	purchase_refused = { product = "shield", reason = "cap" },
 	rebirth = { count = 1, daysSinceJoin = 4.2 },
 	session_end = { sessionSeconds = 640, raids = 2, steals = 1 },
+	event_started_seen = { hoursSinceStart = 3.5 },
+	event_wisp_collected = { shards = 3, capped = false },
+	event_item_bought = { kind = "egg", price = 60, mutation = "Shiny" },
 }
 
 local function eventNames(): { string }
@@ -75,9 +80,13 @@ tests["the schema has exactly the events in playbook Appendix A"] = function()
 		count += 1
 		expect.truthy(Analytics.EVENTS[name], `Appendix A event {name} is in the schema`)
 	end
-	expect.eq(count, 17, "Appendix A lists 17 event names")
+	expect.eq(
+		count,
+		21,
+		"design/ANALYTICS.md lists 21 event names (Appendix A's 17, purchase_refused and the three F23 night events)"
+	)
 	for name in Analytics.EVENTS do
-		expect.truthy(wanted[name], `{name} is an Appendix A event`)
+		expect.truthy(wanted[name], `{name} is in design/ANALYTICS.md`)
 	end
 end
 
@@ -189,7 +198,6 @@ tests["buckets ascend from the field's minimum and have one label per bound"] = 
 end
 
 tests["no event can exceed Roblox's 8,000 custom-field combinations"] = function()
-	local PRODUCTS = 50 -- generous: an id field is a server product key
 	for _, name in eventNames() do
 		local spec = Analytics.EVENTS[name]
 		local combinations = 1
@@ -198,7 +206,6 @@ tests["no event can exceed Roblox's 8,000 custom-field combinations"] = function
 			local options = if field.kind == "bool"
 				then 2
 				elseif field.kind == "enum" then #(field.values :: { string })
-				elseif field.kind == "id" then PRODUCTS
 				else #(slot.labels :: { string })
 			combinations *= options
 		end
@@ -214,7 +221,7 @@ tests["no event carries a user id, a name or free text"] = function()
 				expect.falsy(string.find(string.lower(field), word, 1, true), `{name}.{field} is not identifying`)
 			end
 			expect.truthy(
-				spec.kind == "enum" or spec.kind == "bool" or spec.kind == "number" or spec.kind == "id",
+				spec.kind == "enum" or spec.kind == "bool" or spec.kind == "number",
 				`{name}.{field} has a closed kind`
 			)
 		end
@@ -259,12 +266,18 @@ tests["validate refuses wrong types, bad numbers and values outside an enum"] = 
 	expect.truthy((Analytics.validate("raid_ended", with(ended, "tierTaken", "None"))), "None is a tier taken")
 end
 
-tests["an id field takes only a short server identifier, never player-typed text"] = function()
+tests["product is an enum of the Config.Purchases keys plus unknown, never player-typed text"] = function()
 	local base = EXAMPLES.purchase
-	for _, good in { "VipPass", "lantern_night", "Shield24h" } do
-		expect.truthy((Analytics.validate("purchase", with(base, "product", good))), good)
+	local expected = 1 -- "unknown"
+	for _, group in { Config.Purchases.passes, Config.Purchases.products } do
+		for key in group :: any do
+			expected += 1
+			expect.truthy((Analytics.validate("purchase", with(base, "product", key))), key)
+		end
 	end
-	local bad = { "", "Vip Pass", "vip-pass", "1Shield", "hello world!", "<b>x</b>", string.rep("a", 33), 12 }
+	expect.eq(#Analytics.PRODUCTS, expected, "every key once, plus unknown")
+	expect.truthy((Analytics.validate("purchase_refused", with(EXAMPLES.purchase_refused, "product", "unknown"))))
+	local bad = { "", "Vip Pass", "VIP", "SomePlayerName", "hello world!", "<b>x</b>", string.rep("a", 33), 12 }
 	for _, value in bad do
 		expect.falsy((Analytics.validate("purchase", with(base, "product", value))), `refuses {tostring(value)}`)
 	end
@@ -494,8 +507,36 @@ tests["the budget allows a burst, then refills at its rate"] = function()
 	later.tokens = 0
 	Analytics.take(later, 1e9)
 	expect.truthy(later.tokens <= Analytics.BUDGET_CAPACITY, "never past capacity")
-	-- 15 a minute per player keeps a server under Roblox's 120 + 20 x CCU per minute.
-	expect.truthy(Analytics.BUDGET_REFILL_PER_MINUTE < 20, "steady rate under 20 per player")
+	-- Both buckets together stay under Roblox's 120 + 20 x CCU per minute (20 per player).
+	expect.truthy(
+		Analytics.BUDGET_REFILL_PER_MINUTE + Analytics.ECONOMY_BUDGET_REFILL_PER_MINUTE <= 20,
+		"steady rate within 20 per player"
+	)
+end
+
+tests["the economy refill covers the auto-collect flows per minute (DenIncome, DenCollect, Collect)"] = function()
+	local flowsPerCollect = 3
+	local perMinute = flowsPerCollect * 60 / Config.Purchases.autoCollectSeconds
+	expect.truthy(
+		Analytics.ECONOMY_BUDGET_REFILL_PER_MINUTE >= perMinute,
+		`economy refill {Analytics.ECONOMY_BUDGET_REFILL_PER_MINUTE}/min is below auto-collect's {perMinute}/min`
+	)
+end
+
+tests["economy events have their own bucket, so cheap events cannot starve them"] = function()
+	local events = Analytics.newBudget(100)
+	local economy = Analytics.newEconomyBudget(100)
+	for _ = 1, Analytics.BUDGET_CAPACITY do
+		Analytics.take(events, 100)
+	end
+	expect.falsy(Analytics.take(events, 100), "the event bucket is empty")
+	for i = 1, Analytics.ECONOMY_BUDGET_CAPACITY do
+		expect.truthy(Analytics.take(economy, 100), `economy still has token {i}`)
+	end
+	expect.falsy(Analytics.take(economy, 100), "and spends only its own")
+	local perToken = 60 / Analytics.ECONOMY_BUDGET_REFILL_PER_MINUTE
+	expect.truthy(Analytics.take(economy, 100 + perToken * 1.01), "refills at its own rate")
+	expect.falsy(Analytics.take(economy, 100 + perToken * 1.5), "one token per refill period")
 end
 
 -- Economy -------------------------------------------------------------------------------------
@@ -508,7 +549,10 @@ tests["economy flows stay within Roblox's limits and standard transaction types"
 	local counted = { currencies = 0, types = 0, skus = 0 }
 	for id, flow in Analytics.ECONOMY do
 		expect.truthy(flow.flow == "Source" or flow.flow == "Sink", `{id} flow`)
-		expect.truthy(flow.currency == "Glow" or flow.currency == "DenGlow", `{id} currency`)
+		expect.truthy(
+			flow.currency == "Glow" or flow.currency == "DenGlow" or flow.currency == "MoonShards",
+			`{id} currency`
+		)
 		expect.truthy(table.find(standard, flow.transactionType), `{id} uses a standard transaction type`)
 		expect.truthy(string.match(flow.sku, "^%u%w*$"), `{id} sku is an identifier`)
 		if not currencies[flow.currency] then
@@ -531,6 +575,8 @@ tests["economy flows stay within Roblox's limits and standard transaction types"
 	expect.eq(Analytics.ECONOMY.Collect.flow, "Source")
 	expect.eq(Analytics.ECONOMY.DenCollect.flow, "Sink")
 	expect.eq(Analytics.ECONOMY.DenRaided.currency, "DenGlow", "raids take stored Glow, never banked")
+	expect.eq(Analytics.ECONOMY.Rebirth.currency, "Glow", "banked Glow lost")
+	expect.eq(Analytics.ECONOMY.DenRebirth.currency, "DenGlow", "stored Glow lost, matched to DenGlow sources")
 end
 
 tests["economy refuses unknown flows, non-positive amounts and bad balances"] = function()
@@ -567,12 +613,34 @@ tests["NotificationService's track calls map onto the schema, dropping raidId"] 
 	local _, throttled =
 		Analytics.fromNotification("notification_sent", { userId = 7, category = "revenge", result = "Throttled" })
 	expect.eq((throttled :: any).result, "Throttled", "a throttled send keeps its result")
+	local _, capped =
+		Analytics.fromNotification("notification_sent", { userId = 7, category = "revenge", result = "Capped" })
+	expect.eq((capped :: any).result, "Capped", "a daily-cap skip keeps its result")
+	expect.truthy((Analytics.validate("notification_sent", capped)), "Capped validates")
+	local _, badResult =
+		Analytics.fromNotification("notification_sent", { userId = 7, category = "revenge", result = "Nope" })
+	expect.falsy((Analytics.validate("notification_sent", badResult)), "unknown result still fails")
 	expect.eq((Analytics.fromNotification("raid_started", { userId = 7 })), nil, "only its four events")
 	expect.eq((Analytics.fromNotification("optin_result", { accepted = true })), nil, "no userId")
 	expect.eq((Analytics.fromNotification("optin_result", { userId = 0 / 0 })), nil, "NaN userId")
 	expect.eq((Analytics.fromNotification("optin_result", nil)), nil, "no fields")
+	local raider = select(
+		2,
+		Analytics.fromNotification("notification_sent", { userId = 7, category = "revenge", attributedTo = "Raider" })
+	)
+	expect.eq((raider :: any).attributedTo, "Raider", "a raider-logged send keeps its attribution")
+	expect.truthy((Analytics.validate("notification_sent", raider)), "Raider validates")
+	local defender = select(2, Analytics.fromNotification("notification_sent", { userId = 7, category = "revenge" }))
+	expect.eq((defender :: any).attributedTo, "Defender", "default Defender")
 	local _, bad = Analytics.fromNotification("notification_sent", { userId = 7, category = "hi there" })
 	expect.falsy((Analytics.validate("notification_sent", bad)), "a bad category still fails validation")
+end
+
+tests["a Player that left is accepted only while its session is open (session_end logs once)"] = function()
+	expect.truthy(Analytics.acceptPlayer(true, false), "in the game: always")
+	expect.truthy(Analytics.acceptPlayer(true, true), "in the game with a session")
+	expect.truthy(Analytics.acceptPlayer(false, true), "leaving with an open session: session_end may log")
+	expect.falsy(Analytics.acceptPlayer(false, false), "left and forgotten: nothing reopens a session")
 end
 
 return tests

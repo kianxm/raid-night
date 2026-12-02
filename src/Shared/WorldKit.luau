@@ -58,6 +58,7 @@ WorldKit.Pieces = table.freeze({
 	vault_door = piece("Decor", 2, 4),
 	plaza = piece("Anchor", 1, 6),
 	lamp_post = piece("Decor", 2, 3), -- street lamps and each den's lantern
+	shop_stall = piece("Anchor", 1, 5), -- F18: the Shop landmark on each den's street frontage
 	trap_slow_puddle = piece("Anchor", 1, 2),
 	trap_net = piece("Anchor", 1, 2),
 	trap_sprinkler = piece("Anchor", 1, 2),
@@ -129,8 +130,8 @@ WorldKit.Den = table.freeze({
 	lights = 1, -- the lantern's PointLight; pads have none
 	-- Instances other than parts that a den's own build makes: Model, Border Model, Pads Folder,
 	-- Props Folder, vault door Model, lantern Model + PointLight, Sign SurfaceGui + TextLabel,
-	-- Contents Folder.
-	otherInstances = 10,
+	-- Contents Folder, and the shop stall's ProximityPrompt + SurfaceGui + TextLabel.
+	otherInstances = 13,
 	padPromptInstances = 1, -- RaidService's StealPrompt on each shown pad
 })
 
@@ -188,6 +189,7 @@ function WorldKit.denCost(shownPads: number, critters: number, withArt: boolean?
 		+ partsOf("den_sign", withArt)
 		+ partsOf("vault_door", withArt)
 		+ partsOf("lamp_post", withArt)
+		+ partsOf("shop_stall", withArt)
 		+ shownPads * partsOf("pad", withArt)
 		+ locked * partsOf("pad_locked", withArt)
 	local parts = own + X.stationParts + critters * X.critterParts
@@ -201,7 +203,7 @@ function WorldKit.denCost(shownPads: number, critters: number, withArt: boolean?
 		parts = parts,
 		instances = instances,
 		lights = D.lights,
-		guis = 1 + critters * X.critterGuis, -- the sign, and a name tag per critter
+		guis = 2 + critters * X.critterGuis, -- the sign, the stall's SHOP board, and a name tag per critter
 	}
 end
 

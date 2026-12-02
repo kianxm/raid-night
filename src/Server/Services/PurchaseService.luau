@@ -16,7 +16,7 @@
 	    unless the item's offerRestricted says so (none does at launch; VIP is hidden too, D-065,
 	    and its Glow bonus is Economy.glowBoostFactor's). A receipt for an item the player may not get answers
 	    NotProcessedYet and grants nothing.
-	  - Everything is off while Config.Flags.purchases is false, and an item whose id is still 0
+	  - Everything is off while the live `purchases` flag is false, and an item whose id is still 0
 	    (not created in the Creator Dashboard) is never offered, granted or checked.
 	  - The restriction, pass ownership and Lantern Night come only from the server
 	    (PolicyService, MarketplaceService, this service's timer), never from a client.
@@ -55,6 +55,24 @@
 	first grant of a product receipt (never for a redelivery) and once per pass purchase
 	MarketplaceService confirms.
 
+	WARNING: the hook's test ids (9000001...) may be real product ids in some other experience. With
+	the hook's flag "on", never tap Buy in the Studio shop: a real prompt could charge Robux.
+	Studio test hook (never installed outside RunService:IsStudio(); no real prompt is possible while
+	product ids are 0): ServerStorage.ReceiptTestHook, a BindableFunction. Config is never changed;
+	the overrides live in this server's memory and only the Studio hook sets them. Every command
+	returns a string (errors as "error: ..."). A receipt needs a real player in the test session.
+	  ("flag", "on"|"off"|"reset")   purchases flag override. "on" also gives every item a test id
+	                                 (9000001...) and a test event id; "off" keeps the ids (kill switch
+	                                 test); "reset" drops both.
+	  ("policy", userId, "restricted"|"open"|"unknown"|"reset")  PolicyService answer override.
+	  ("offers", userId)             the keys PurchaseService.offers would send, and policy/flag state.
+	  ("receipt", userId, productKey, purchaseId)  runs the real processReceipt callback with a fake
+	                                 receipt info; returns "<Decision> | glow ... | receipts ...".
+	  ("hideProfile", userId, true|false)  the receipt path sees no profile for userId (a receipt
+	                                 before the load): it waits, then answers NotProcessedYet.
+	  ("waitSeconds", n)             replaces RECEIPT_WAIT_SECONDS (default 60) for quick checks.
+	  ("state", userId)              glow, shield, receipts, event passes, accessories.
+
 	Server API:
 	  policyOf(userId) -> Economy.PurchasePolicy
 	  ownsPass(userId, passKey) -> boolean       MarketplaceService ownership, never saved
@@ -67,6 +85,9 @@ local Players = game:GetService("Players")
 local MarketplaceService = game:GetService("MarketplaceService")
 local PolicyService = game:GetService("PolicyService")
 local ReplicatedStorage = game:GetService("ReplicatedStorage")
+local RunService = game:GetService("RunService")
+local ServerStorage = game:GetService("ServerStorage")
+local ServerScriptService = game:GetService("ServerScriptService")
 
 local Shared = ReplicatedStorage.Shared
 local Config = require(Shared.Config) :: any
@@ -76,6 +97,7 @@ local RaidRules = require(Shared.RaidRules) :: any
 local Net = require(Shared.Net) :: any
 local RateLimit = require(Shared.RateLimit) :: any
 local DataService = require(script.Parent.DataService) :: any
+local FlagService = require(script.Parent.FlagService) :: any
 local IncomeService = require(script.Parent.IncomeService) :: any
 local AnalyticsService = require(script.Parent.AnalyticsService) :: any
 
@@ -104,6 +126,29 @@ local announce: RemoteEvent? = nil
 
 local PurchaseService = {}
 
+-- Studio-only overrides, set by the ReceiptTestHook and nowhere else (see the header).
+local studio = {
+	flag = nil :: boolean?, -- purchases flag override
+	ids = false, -- items carry test ids (Config's are 0 until created)
+	policy = {} :: { [number]: boolean? }, -- userId -> restricted override (nil entry = none)
+	policyUnknown = {} :: { [number]: boolean },
+	hidden = {} :: { [number]: boolean }, -- userId -> profile reads as not loaded
+	waitSeconds = nil :: number?,
+	catalog = nil :: any,
+}
+
+-- Config.Purchases, or in Studio with the hook's test ids a copy with ids and an event id.
+local function catalog(): any
+	return studio.catalog or Config.Purchases
+end
+
+local function profileOf(userId: number): any
+	if studio.hidden[userId] then
+		return nil
+	end
+	return DataService.getProfile(userId)
+end
+
 local function stateOf(userId: number): PlayerState
 	local state = states[userId]
 	if not state then
@@ -117,7 +162,10 @@ function PurchaseService.policyOf(userId: number): any
 	local state = states[userId]
 	return {
 		paidRandomRestricted = if state then state.restricted else nil,
-		purchasesEnabled = Config.Flags.purchases == true,
+		-- The Studio hook replaces the live value for a playtest, but StudioFlagOff_purchases always
+		-- wins, including in ProcessReceipt's canGrant.
+		purchasesEnabled = (if studio.flag ~= nil then studio.flag else FlagService.get("purchases"))
+			and not FlagService.studioForcedOff("purchases"),
 	}
 end
 
@@ -127,7 +175,7 @@ function PurchaseService.ownsPass(userId: number, passKey: string): boolean
 end
 
 function PurchaseService.perkActive(userId: number, passKey: string): boolean
-	local item = Config.Purchases.passes[passKey]
+	local item = catalog().passes[passKey]
 	if not item then
 		return false
 	end
@@ -135,9 +183,10 @@ function PurchaseService.perkActive(userId: number, passKey: string): boolean
 end
 
 function PurchaseService.offers(userId: number): { any }
-	return Economy.shopOffers(Config.Purchases, PurchaseService.policyOf(userId), function(key: string): boolean
+	local profile = profileOf(userId)
+	return Economy.shopOffers(catalog(), PurchaseService.policyOf(userId), function(key: string): boolean
 		return PurchaseService.ownsPass(userId, key)
-	end)
+	end, if profile then { shieldUntil = profile.shieldUntil, eventPasses = profile.eventPasses } else nil, os.time())
 end
 
 function PurchaseService.lanternNightEndsAt(): number
@@ -157,7 +206,12 @@ local function loadPolicy(player: Player)
 		end)
 		if ok and type(info) == "table" and type(info.ArePaidRandomItemsRestricted) == "boolean" then
 			local state = states[userId]
-			if state and player.Parent == Players then
+			if
+				state
+				and player.Parent == Players
+				and studio.policy[userId] == nil
+				and not studio.policyUnknown[userId]
+			then
 				state.restricted = info.ArePaidRandomItemsRestricted
 				state.policyDone = true
 				IncomeService.setGlowInputs(
@@ -206,20 +260,61 @@ local function setOwned(player: Player, passKey: string, owned: boolean)
 	end
 end
 
--- MarketplaceService's own answer on whether `player` owns pass `passId`; false when it fails.
-local function ownsPassAsync(player: Player, passId: number): boolean
+-- MarketplaceService's own answer on whether `player` owns pass `passId`: (answered, owned).
+-- answered = false when the call errors. Studio only: ServerScriptService attribute
+-- "PassCheckFailures" = N makes the next N checks error, and "PassCheckStudioOwn" = a pass key
+-- makes that pass answer owned (its id is 0 until the pass is created) once failures are used up.
+local function ownsPassAsync(player: Player, passId: number, passKey: string?): (boolean, boolean)
+	if RunService:IsStudio() then
+		local failures = ServerScriptService:GetAttribute("PassCheckFailures")
+		if type(failures) == "number" and failures > 0 then
+			ServerScriptService:SetAttribute("PassCheckFailures", failures - 1)
+			return false, false
+		end
+		if passKey ~= nil and ServerScriptService:GetAttribute("PassCheckStudioOwn") == passKey then
+			return true, true
+		end
+	end
 	local ok, owned = pcall(function(): any
 		return MarketplaceService:UserOwnsGamePassAsync(player.UserId, passId)
 	end)
-	return ok and owned == true
+	return ok, ok and owned == true
 end
 
--- Checks every created pass. A failed check counts as not owned (fail closed); a later purchase
--- in this session still turns it on (PromptGamePassPurchaseFinished).
+-- Checks every created pass. A failed check counts as not owned for now (fail closed) and is
+-- retried on Config.Purchases.passCheckBackoffSeconds, then at the last interval for as long as
+-- the player is in the game (never cached as "off" for a session); a later success grants the
+-- perks. A clean "not owned" answer is final. A purchase in this session also turns it on
+-- (PromptGamePassPurchaseFinished). Studio only: ServerScriptService attribute
+-- "PassCheckRetrySeconds" = N replaces every retry delay with N seconds (to watch retries quickly).
+local function checkPass(player: Player, key: string, passId: number)
+	local schedule = Config.Purchases.passCheckBackoffSeconds
+	local retry = 0
+	while player.Parent == Players do
+		local answered, owned = ownsPassAsync(player, passId, key)
+		if answered then
+			if owned then
+				setOwned(player, key, true)
+			end
+			return
+		end
+		retry += 1
+		local delay = Economy.passCheckDelay(retry) or schedule[#schedule]
+		if RunService:IsStudio() then
+			local override = ServerScriptService:GetAttribute("PassCheckRetrySeconds")
+			if type(override) == "number" and override >= 1 then
+				delay = override
+			end
+		end
+		task.wait(delay)
+	end
+end
+
 local function loadPasses(player: Player)
+	local studioKey = if RunService:IsStudio() then ServerScriptService:GetAttribute("PassCheckStudioOwn") else nil
 	for key, item in Config.Purchases.passes do
-		if item.id > 0 and ownsPassAsync(player, item.id) then
-			setOwned(player, key, true)
+		if item.id > 0 or key == studioKey then
+			task.spawn(checkPass, player, key, item.id)
 		end
 	end
 end
@@ -256,11 +351,19 @@ end
 local function startLanternNight(buyer: Player, now: number)
 	lanternEndsAt = Economy.extendLanternNight(lanternEndsAt, now)
 	lanternBuyer = { userId = buyer.UserId, name = buyer.DisplayName }
+	-- The boost has started: a throw here must not reach ProcessReceipt's undo, which would take the
+	-- receipt back and let a redelivery extend Lantern Night twice for one payment (review 12 nit 1).
 	for _, player in Players:GetPlayers() do
-		IncomeService.setGlowInputs(player.UserId, { lanternNightUntil = lanternEndsAt }, now)
+		local ok, err = pcall(IncomeService.setGlowInputs, player.UserId, { lanternNightUntil = lanternEndsAt }, now)
+		if not ok then
+			warn(`[PurchaseService] Lantern Night glow inputs failed for {player.UserId}: {err}`)
+		end
 	end
 	for _, player in Players:GetPlayers() do
-		announceLanternNight(player)
+		local ok, err = pcall(announceLanternNight, player)
+		if not ok then
+			warn(`[PurchaseService] Lantern Night announce failed for {player.UserId}: {err}`)
+		end
 	end
 end
 
@@ -275,13 +378,33 @@ local function canGrant(item: any, profile: any, now: number): boolean
 	elseif item.kind == "lanternNight" then
 		return true
 	elseif item.kind == "eventPass" then
-		local eventId = Config.Purchases.currentEventId
-		return eventId ~= "" and not Profile.hasEventPass(profile, eventId)
+		local eventId = catalog().currentEventId -- the same key rule as Profile.grantEventPass
+		return type(eventId) == "string"
+			and #eventId > 0
+			and #eventId <= 100
+			and not Profile.hasEventPass(profile, eventId)
 	elseif item.kind == "accessory" then
 		local id = item.accessoryId
 		return type(id) == "string" and #id > 0 and #id <= 100
 	end
 	return false -- unknown kind: never granted
+end
+
+-- Why canGrant or purchaseOffered said no, for the log and the purchase_refused event.
+local function refusalReason(item: any, policy: any): string
+	if item == nil then
+		return "product"
+	elseif policy.purchasesEnabled ~= true then
+		return "off"
+	elseif not Economy.purchaseOffered(item, policy) then
+		return if policy.paidRandomRestricted == nil then "policy_unknown" else "restricted"
+	elseif item.kind == "shield" then
+		return "cap"
+	elseif item.kind == "eventPass" then
+		local eventId = catalog().currentEventId
+		return if type(eventId) == "string" and #eventId > 0 and #eventId <= 100 then "owned" else "event"
+	end
+	return "other"
 end
 
 local function grant(item: any, player: Player, profile: any, now: number): boolean
@@ -292,7 +415,7 @@ local function grant(item: any, player: Player, profile: any, now: number): bool
 		startLanternNight(player, now)
 		return true
 	elseif item.kind == "eventPass" then
-		return Profile.grantEventPass(profile, Config.Purchases.currentEventId, now)
+		return Profile.grantEventPass(profile, catalog().currentEventId, now)
 	elseif item.kind == "accessory" then
 		return Profile.grantAccessory(profile, item.accessoryId)
 	end
@@ -308,11 +431,11 @@ local function decide(info: any): string
 	local userId: number = info.PlayerId
 	local purchaseId: any = info.PurchaseId
 	local productId: number = info.ProductId
-	local _, item = Economy.productById(productId)
+	local _, item = Economy.productById(productId, catalog())
 	-- Roblox may redeliver only when the player joins, before their profile loads (after a forced
 	-- shutdown the load waits ~45 s for the dead server's lock). So wait while they are here: for
 	-- the profile, and for a first grant of a Robux-linked product, for loadPolicy to finish.
-	local deadline = os.clock() + RECEIPT_WAIT_SECONDS
+	local deadline = os.clock() + (studio.waitSeconds or RECEIPT_WAIT_SECONDS)
 	local function waitFor(ready: () -> boolean): boolean
 		while not ready() do
 			local here = Players:GetPlayerByUserId(userId)
@@ -324,11 +447,11 @@ local function decide(info: any): string
 		return true
 	end
 	if not waitFor(function(): boolean
-		return DataService.getProfile(userId) ~= nil
+		return profileOf(userId) ~= nil
 	end) then
 		return "NotProcessedYet" -- redelivered when they are back
 	end
-	local loaded = DataService.getProfile(userId)
+	local loaded = profileOf(userId)
 	if item and item.robuxLinked and loaded and not Profile.hasReceipt(loaded, purchaseId) then
 		waitFor(function(): boolean
 			local state = states[userId]
@@ -337,7 +460,7 @@ local function decide(info: any): string
 	end
 	-- Fetched again after the waits: the session may have changed while we yielded.
 	local player = Players:GetPlayerByUserId(userId)
-	local profile = DataService.getProfile(userId)
+	local profile = profileOf(userId)
 	if not player or not profile then
 		return "NotProcessedYet"
 	end
@@ -348,9 +471,15 @@ local function decide(info: any): string
 			return Profile.hasReceipt(profile, purchaseId)
 		end,
 		canGrant = function(): boolean
-			return item ~= nil
-				and Economy.purchaseOffered(item, PurchaseService.policyOf(userId))
-				and canGrant(item, profile, now)
+			local policy = PurchaseService.policyOf(userId)
+			if item ~= nil and Economy.purchaseOffered(item, policy) and canGrant(item, profile, now) then
+				return true
+			end
+			local reason = refusalReason(item, policy)
+			local key = Economy.productById(productId, catalog())
+			warn(`[PurchaseService] refused receipt {purchaseId} for {userId}: product {key or "unknown"} ({reason})`)
+			AnalyticsService.track(player, "purchase_refused", { product = key or "unknown", reason = reason })
+			return false
 		end,
 		record = function(): boolean
 			return Profile.recordReceipt(profile, purchaseId, productId, now)
@@ -362,6 +491,9 @@ local function decide(info: any): string
 			end
 			granted = ok
 			return ok
+		end,
+		undo = function()
+			profile.receipts[purchaseId] = nil
 		end,
 		save = function(): boolean
 			local saved, why = DataService.saveNow(userId, function(data: any): boolean
@@ -375,9 +507,12 @@ local function decide(info: any): string
 	})
 	if decision == "PurchaseGranted" then
 		refreshLater(player) -- a shield shows in DenState
-		local key = Economy.productById(productId)
+		local key = Economy.productById(productId, catalog())
 		if granted and key and item then
-			AnalyticsService.track(player, "purchase", { product = key, price = item.price })
+			local spent = if type(info.CurrencySpent) == "number" and info.CurrencySpent >= 0
+				then info.CurrencySpent
+				else item.price
+			AnalyticsService.track(player, "purchase", { product = key, price = spent })
 		end
 	end
 	return decision
@@ -393,6 +528,156 @@ local function processReceipt(info: any): Enum.ProductPurchaseDecision
 		return Enum.ProductPurchaseDecision.PurchaseGranted
 	end
 	return Enum.ProductPurchaseDecision.NotProcessedYet
+end
+
+-- Studio test hook ---------------------------------------------------------------------------------
+
+local function countKeys(t: any): number
+	local n = 0
+	if type(t) == "table" then
+		for _ in t do
+			n += 1
+		end
+	end
+	return n
+end
+
+local function summary(userId: number): string
+	local profile = DataService.getProfile(userId)
+	if not profile then
+		return "no profile"
+	end
+	return `glow {profile.glow} | shieldUntil {profile.shieldUntil} | receipts {countKeys(profile.receipts)}`
+		.. ` | eventPasses {countKeys(profile.eventPasses)} | accessories {countKeys(profile.accessories)}`
+end
+
+local function setFlag(mode: any): string
+	if mode == "on" then
+		studio.flag = true
+		local copy: any = table.clone(Config.Purchases)
+		local id = 9000000
+		for _, group in { "passes", "products" } do
+			local items: any = {}
+			local keys = {}
+			for key in Config.Purchases[group] do
+				table.insert(keys, key)
+			end
+			table.sort(keys)
+			for _, key in keys do
+				id += 1
+				items[key] = table.freeze(setmetatable({ id = id }, { __index = Config.Purchases[group][key] }) :: any)
+			end
+			copy[group] = items
+		end
+		copy.currentEventId = "studio_test_event"
+		studio.catalog = copy
+		studio.ids = true
+	elseif mode == "off" then
+		studio.flag = false
+	elseif mode == "reset" then
+		studio.flag = nil
+		studio.catalog = nil
+		studio.ids = false
+	else
+		return 'error: flag expects "on", "off" or "reset"'
+	end
+	return `flag override {tostring(studio.flag)}, test ids {tostring(studio.ids)}`
+end
+
+local function setPolicy(userId: any, mode: any): string
+	local state = if type(userId) == "number" then states[userId] else nil
+	if not state then
+		return "error: no such player"
+	end
+	local uid: number = userId
+	studio.policy[uid] = nil
+	studio.policyUnknown[uid] = nil
+	if mode == "restricted" or mode == "open" then
+		studio.policy[uid] = mode == "restricted"
+		state.restricted = mode == "restricted"
+	elseif mode == "unknown" then
+		studio.policyUnknown[uid] = true
+		state.restricted = nil
+	elseif mode ~= "reset" then
+		return 'error: policy expects "restricted", "open", "unknown" or "reset"'
+	end
+	state.policyDone = true
+	local restricted: boolean? = state.restricted
+	IncomeService.setGlowInputs(uid, { paidRandomRestricted = restricted }, os.time())
+	return `restricted {tostring(restricted)}`
+end
+
+local function offersText(userId: any): string
+	if type(userId) ~= "number" or not states[userId] then
+		return "error: no such player"
+	end
+	local keys = {}
+	for _, offer in PurchaseService.offers(userId) do
+		table.insert(keys, `{offer.key}`)
+	end
+	local policy = PurchaseService.policyOf(userId)
+	return `offers [{table.concat(keys, ",")}] | restricted {tostring(policy.paidRandomRestricted)}`
+		.. ` | purchasesEnabled {tostring(policy.purchasesEnabled)}`
+end
+
+local function receiptText(userId: any, key: any, purchaseId: any): string
+	if type(userId) ~= "number" or type(key) ~= "string" or type(purchaseId) ~= "string" then
+		return "error: receipt expects (userId, productKey, purchaseId)"
+	end
+	local item = catalog().products[key]
+	if not item then
+		return "error: unknown product key"
+	end
+	local before = summary(userId)
+	local decision = processReceipt({
+		PlayerId = userId,
+		PurchaseId = purchaseId,
+		ProductId = item.id,
+		CurrencySpent = item.price,
+		CurrencyType = Enum.CurrencyType.Robux,
+		PlaceIdWherePurchased = game.PlaceId,
+	})
+	return `{decision.Name} | before: {before} | after: {summary(userId)}`
+end
+
+local function testHook(command: any, a: any, b: any, c: any): string
+	if command == "flag" then
+		return setFlag(a)
+	elseif command == "policy" then
+		return setPolicy(a, b)
+	elseif command == "offers" then
+		return offersText(a)
+	elseif command == "receipt" then
+		return receiptText(a, b, c)
+	elseif command == "hideProfile" then
+		if type(a) ~= "number" or type(b) ~= "boolean" then
+			return "error: hideProfile expects (userId, boolean)"
+		end
+		studio.hidden[a] = if b then true else nil
+		return `profile hidden for {a}: {tostring(b)}`
+	elseif command == "waitSeconds" then
+		if type(a) ~= "number" or a < 0 or a > RECEIPT_WAIT_SECONDS then
+			return `error: waitSeconds expects 0..{RECEIPT_WAIT_SECONDS}`
+		end
+		studio.waitSeconds = a
+		return `receipt wait {a}s`
+	elseif command == "state" then
+		return if type(a) == "number" then summary(a) else "error: state expects (userId)"
+	end
+	return "error: unknown command"
+end
+
+local function installTestHook()
+	if not RunService:IsStudio() then
+		return
+	end
+	local bindable = Instance.new("BindableFunction")
+	bindable.Name = "ReceiptTestHook"
+	bindable.OnInvoke = function(command: any, a: any, b: any, c: any): string
+		local ok, result = pcall(testHook, command, a, b, c)
+		return if ok then result else `error: {result}`
+	end
+	bindable.Parent = ServerStorage
 end
 
 -- Lifecycle --------------------------------------------------------------------------------------
@@ -472,6 +757,7 @@ function PurchaseService.start()
 		end,
 	})
 	MarketplaceService.ProcessReceipt = processReceipt
+	installTestHook()
 	MarketplaceService.PromptGamePassPurchaseFinished:Connect(
 		function(player: Player, passId: number, purchased: boolean)
 			local key = passKeyById(passId)
@@ -485,7 +771,7 @@ function PurchaseService.start()
 					if player.Parent ~= Players then
 						return
 					end
-					if ownsPassAsync(player, passId) then
+					if select(2, ownsPassAsync(player, passId, nil)) then
 						local already = PurchaseService.ownsPass(player.UserId, key)
 						setOwned(player, key, true)
 						if not already then
@@ -505,6 +791,9 @@ function PurchaseService.start()
 	Players.PlayerAdded:Connect(onPlayerAdded)
 	Players.PlayerRemoving:Connect(function(player: Player)
 		states[player.UserId] = nil
+		studio.policy[player.UserId] = nil
+		studio.policyUnknown[player.UserId] = nil
+		studio.hidden[player.UserId] = nil
 	end)
 	for _, player in Players:GetPlayers() do
 		onPlayerAdded(player)

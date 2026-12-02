@@ -50,9 +50,10 @@ tests["raid code reads Config.Flags only through Escrow.canStartTransfer"] = fun
 	for _, path in FILES do
 		local code = codeOnly(fs.readFile(path))
 		local kind = kinds[path]
-		expect.eq(count(code, "Flags"), if kind then 1 else 0, `{path}: flag reads`)
+		expect.eq(count(code, "Config.Flags"), 0, `{path}: never reads the frozen flags directly`)
+		expect.eq(count(code, "killSwitches"), if kind then 1 else 0, `{path}: flag reads`)
 		if kind then
-			local check = `Escrow.canStartTransfer(Config.Flags, "{kind}"`
+			local check = `Escrow.canStartTransfer(StudioFlags.killSwitches(), "{kind}"`
 			expect.eq(count(code, check), 1, `{path}: and it is the {kind} kill-switch check`)
 		end
 	end
@@ -66,9 +67,19 @@ tests["async raids: start checks, lock on every end, nothing private to the clie
 	local start = string.sub(code, first :: number, last :: number)
 	expect.truthy(string.find(start, "RaidRules.canStartAsync(", 1, true), "pure start checks")
 	expect.truthy(string.find(start, "SnapshotService.blockedBy(player.UserId)", 1, true), "raider's block list")
+	expect.truthy(string.find(start, "Matchmaking.ownBlockList(", 1, true), "own list falls back to the snapshot (F19)")
+	expect.truthy(string.find(start, "raiderBlocked = { targetUserId }", 1, true), "unreadable own list fails closed")
+	local service = codeOnly(fs.readFile("src/Server/Services/MatchmakingService.luau"))
+	local from = string.find(service, "local function computeTargets", 1, true)
+	expect.truthy(from, "computeTargets found")
+	local body = string.sub(service, from :: number, (from :: number) + 1500)
+	expect.truthy(
+		string.find(body, "Matchmaking.ownBlockList(", 1, true),
+		"portal reads the raider's list via ownBlockList"
+	)
 	local presence = string.find(start, "pcall(MatchmakingService.getPresence, targetUserId)", 1, true)
 	expect.truthy(presence, "presence, read under pcall")
-	local failClosed = string.find(start, "if not presenceRead or presenceOk == false then", 1, true)
+	local failClosed = string.find(start, "if not presenceRead or presenceOk ~= true then", 1, true)
 	expect.truthy(failClosed and failClosed > (presence :: number), "a failed presence read refuses (fail closed)")
 	local lock = string.find(start, "MatchmakingService.acquireLock(", 1, true)
 	local release = string.find(start, "MatchmakingService.releaseLock, targetUserId, raidId", 1, true)
@@ -77,7 +88,7 @@ tests["async raids: start checks, lock on every end, nothing private to the clie
 	local endLast = string.find(code, "local function grab", 1, true)
 	local finish = string.sub(code, endFirst :: number, endLast :: number)
 	expect.eq(
-		count(finish, "pcall(MatchmakingService.releaseLock, raid.defenderUserId, raid.raidId)"),
+		count(finish, "pcall(MatchmakingService.releaseLock, raid.defenderUserId, raid.raidId, shieldUntil)"),
 		1,
 		"every end releases"
 	)
@@ -91,9 +102,15 @@ tests["async raids: start checks, lock on every end, nothing private to the clie
 	local acquire = string.find(enter, "Pocket.acquire()", 1, true)
 	expect.truthy(acquire and (here :: number) < acquire, "before a pocket is taken")
 	expect.truthy(string.find(enter, "pcall(sendHome, player)", 1, true), "a failed entry sends the raider home")
+	expect.truthy(string.find(finish, "MatchmakingService.refreshLock", 1, true), "the escape refreshes the lock")
 	local escapeAt = string.find(finish, "pcall(api.onEscape", 1, true)
 	local releaseAt = string.find(finish, "pcall(MatchmakingService.releaseLock", 1, true)
 	expect.truthy(escapeAt and releaseAt and escapeAt < releaseAt, "the lock is held until escrow answers")
+end
+
+tests["the pocket pad prompt is named StealPrompt, as the client's steal HUD expects"] = function()
+	local code = codeOnly(fs.readFile("src/Server/Raid/Pocket.luau"))
+	expect.truthy(string.find(code, 'prompt.Name = "StealPrompt"', 1, true), "named StealPrompt")
 end
 
 tests["async escape: escrow only, through transferAsync with server-tracked arguments"] = function()

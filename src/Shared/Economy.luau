@@ -380,6 +380,13 @@ function Economy.purchaseOffered(item: CatalogItem, policy: PurchasePolicy): boo
 	return item.robuxLinked ~= true or item.offerRestricted == true or policy.paidRandomRestricted == false
 end
 
+-- Seconds to wait before retry number `retry` (1 = first retry) of a failed pass-ownership check,
+-- from Config.Purchases.passCheckBackoffSeconds; nil once the schedule is used up.
+function Economy.passCheckDelay(retry: number): number?
+	local delay = Config.Purchases.passCheckBackoffSeconds[retry]
+	return if type(retry) == "number" and retry % 1 == 0 and retry >= 1 then delay else nil
+end
+
 -- Whether an owned pass's perk applies: owned, purchases on, the item created, and, when it is
 -- Robux-linked, the player's policy known unrestricted (fail closed). VIP's Glow bonus is
 -- decided by glowBoostFactor instead; its non-Glow perks follow ownership.
@@ -391,11 +398,13 @@ function Economy.perkActive(item: CatalogItem, owns: boolean, policy: PurchasePo
 end
 
 -- The Config.Purchases.products key and entry for a Creator Dashboard product id, or nil.
-function Economy.productById(productId: number): (string?, CatalogItem?)
+-- `catalog` (default Config.Purchases) has the same shape; PurchaseService's Studio hook passes
+-- a copy with test ids.
+function Economy.productById(productId: number, catalog: any?): (string?, CatalogItem?)
 	if type(productId) ~= "number" or productId <= 0 or productId % 1 ~= 0 then
 		return nil, nil
 	end
-	for key, item in Config.Purchases.products :: any do
+	for key, item in (catalog or Config.Purchases).products :: any do
 		if item.id == productId then
 			return key, item
 		end
@@ -412,7 +421,8 @@ end
 	     itself possible). No: "NotProcessedYet", nothing written.
 	  3. record() (Profile.recordReceipt): false here is bad input, never a redelivery (step 1
 	     caught those): "NotProcessedYet", nothing granted.
-	  4. grant(), in the same step as record with no yield between.
+	  4. grant(), in the same step as record with no yield between. If it returns false or
+	     errors, undo() takes the receipt back and the answer is "NotProcessedYet".
 	  5. save(): a confirmed save whose data holds the receipt, and so the grant written in the
 	     same step. Only then "PurchaseGranted". A failed save is "NotProcessedYet", and the
 	     redelivery takes step 1.
@@ -425,6 +435,7 @@ export type ReceiptSteps = {
 	record: () -> boolean,
 	grant: () -> boolean,
 	save: () -> boolean,
+	undo: (() -> ())?, -- takes back record() when grant() fails or errors
 }
 
 function Economy.processReceipt(steps: ReceiptSteps): ReceiptDecision
@@ -434,12 +445,26 @@ function Economy.processReceipt(steps: ReceiptSteps): ReceiptDecision
 	if steps.canGrant() ~= true or steps.record() ~= true then
 		return "NotProcessedYet"
 	end
-	if steps.grant() ~= true then
-		-- Unreachable while canGrant matches grant (no yield between). Never acknowledged; the
-		-- caller logs it.
+	local granted, ok = pcall(steps.grant)
+	if not granted or ok ~= true then
+		-- Unreachable while canGrant matches grant (no yield between). Never acknowledged, and
+		-- the receipt is taken back so a redelivery is not answered as already granted.
+		if steps.undo then
+			steps.undo()
+		end
 		return "NotProcessedYet"
 	end
 	return if steps.save() == true then "PurchaseGranted" else "NotProcessedYet"
+end
+
+-- The player data shopOffers needs: the shield end and the event passes held.
+export type ShopPlayer = { shieldUntil: number, eventPasses: { [string]: number }? }
+
+-- Whether buying a shield now adds its whole Config.Shield.purchasedSeconds under the stack cap
+-- (the same formula as RaidRules.applyPurchasedShield: base + purchased <= now + maxStack).
+function Economy.shieldAddsFullTime(shieldUntil: number, now: number): boolean
+	local base = math.max(shieldUntil, now)
+	return base + Config.Shield.purchasedSeconds <= now + Config.Shield.maxStackSeconds
 end
 
 --[[
@@ -449,14 +474,34 @@ end
 	whose policy is still unknown, is never shown a Robux-linked item unless its offerRestricted
 	says so. Passes first, then products, each sorted by key. Fresh tables. `catalog` has
 	Config.Purchases' shape (tests pass their own).
+	`player` ({ shieldUntil, eventPasses }) and `now` (both or neither) also hide what the server
+	would refuse at the receipt: the event pass when the player holds the current event's pass,
+	and the shield when buying it would not add its full time under the stack cap.
 ]]
-function Economy.shopOffers(catalog: any, policy: PurchasePolicy, owns: ((key: string) -> boolean)?): { Net.ShopOffer }
+function Economy.shopOffers(
+	catalog: any,
+	policy: PurchasePolicy,
+	owns: ((key: string) -> boolean)?,
+	player: ShopPlayer?,
+	now: number?
+): { Net.ShopOffer }
 	local offers: { Net.ShopOffer } = {}
 	if type(catalog) ~= "table" then
 		return offers
 	end
 	local ownsPass: (key: string) -> boolean = owns or function(_key: string): boolean
 		return false
+	end
+	local function shieldFits(): boolean
+		local clock = now
+		if player == nil or clock == nil then
+			return true
+		end
+		return Economy.shieldAddsFullTime(player.shieldUntil, clock)
+	end
+	local function holdsEventPass(): boolean
+		local passes: any = if player then player.eventPasses else nil
+		return type(passes) == "table" and passes[catalog.currentEventId] ~= nil
 	end
 	local function add(group: any, isPass: boolean)
 		if type(group) ~= "table" then
@@ -474,10 +519,8 @@ function Economy.shopOffers(catalog: any, policy: PurchasePolicy, owns: ((key: s
 			local available = if isPass
 				then ownsPass(key) ~= true
 				else type(item) == "table"
-					and (
-						item.kind ~= "eventPass"
-						or (type(catalog.currentEventId) == "string" and catalog.currentEventId ~= "")
-					)
+					and (item.kind ~= "eventPass" or (type(catalog.currentEventId) == "string" and #catalog.currentEventId > 0 and #catalog.currentEventId <= 100 and not holdsEventPass()))
+					and (item.kind ~= "shield" or shieldFits())
 			if available and Economy.purchaseOffered(item, policy) then
 				table.insert(offers, {
 					key = key,
@@ -783,7 +826,7 @@ function Economy.upgradeDen(profile: PlayerProfile, now: number): (boolean, stri
 	if cost == nil then
 		return false, "den is at max level"
 	end
-	if profile.glow < cost then
+	if not (profile.glow >= cost) then -- NaN-safe
 		return false, "not enough Glow"
 	end
 	Economy.accrue(profile, now)
@@ -848,11 +891,55 @@ function Economy.buyGear(profile: PlayerProfile, gearId: any, now: number, shop:
 	return true, nil, cost
 end
 
+-- Player-facing reasons for a refused spend, built on the server (Economy stays pure). The client
+-- shows them as sent and never works a price out.
+Economy.REASON_MAX_LEVEL = "Max level"
+Economy.REASON_UNAVAILABLE = "Not available right now"
+
+-- "Need N more Glow" for a price the player cannot pay, or nil when banked Glow covers it.
+function Economy.glowShortfall(glow: number, cost: number): string?
+	if glow >= cost then
+		return nil
+	end
+	if glow ~= glow then
+		glow = 0 -- a NaN balance is never enough; say how much a clean balance would need
+	end
+	return `Need {math.ceil(cost - glow)} more Glow`
+end
+
+-- Why Economy.upgradeDen would refuse this profile: "Max level" or "Need N more Glow"; nil when
+-- it would succeed. Call it after a refusal (it reads state and changes nothing).
+function Economy.denUpgradeRefusal(profile: PlayerProfile): string?
+	local cost = Economy.upgradeCost(profile.denLevel)
+	if cost == nil then
+		return Economy.REASON_MAX_LEVEL
+	end
+	return Economy.glowShortfall(profile.glow, cost)
+end
+
+-- Why Economy.buyGear would refuse (same `shop`): "Not available right now" for an unknown or
+-- switched-off item or a corrupt price, "Max level", or "Need N more Glow"; nil when it would succeed.
+function Economy.gearRefusal(profile: PlayerProfile, gearId: any, shop: GearShop): string?
+	if not shop.isGearId(gearId) or shop.switchedOn(gearId) ~= true then
+		return Economy.REASON_UNAVAILABLE
+	end
+	local cost = shop.upgradeCost(gearId, shop.level(profile, gearId))
+	if cost == nil then
+		return Economy.REASON_MAX_LEVEL
+	end
+	if type(cost) ~= "number" or not (cost > 0) or cost == math.huge then
+		return Economy.REASON_UNAVAILABLE
+	end
+	return Economy.glowShortfall(profile.glow, cost)
+end
+
 --[[
 	Rescue egg (decision D-004): a player with no critters at all and not enough Glow (banked plus
 	stored) for an egg gets their next egg free. This is how a new player starts (Profile.new gives
 	0 Glow and no critters), and it means nobody can be raided into a dead end. It cannot be
-	farmed: nothing sells critters, so the only way back to zero critters is losing them all.
+	farmed by selling: nothing sells critters, so the way back to zero critters is losing them all.
+	Escrow can move untradeable critters, so an alt could feed rescue Commons to a main; the value is low
+	and accepted.
 
 	It hatches from its own fixed table (RESCUE_EGG_TIER, Common only), whatever eggMaxTier says,
 	and the critter it hatches is never tradeable (decision D-005).
@@ -910,6 +997,20 @@ end
 -- `onboarding` as for paidEggPrice: pass Profile.onboardingStatus(profile) on the server.
 function Economy.eggCost(profile: PlayerProfile, onboarding: Net.OnboardingStatus?): number
 	return if Economy.isRescueEgg(profile) then 0 else Economy.paidEggPrice(profile.denLevel, onboarding)
+end
+
+-- Why the next egg cannot be bought for lack of Glow: "Need N more Glow", or nil when the player
+-- can afford it (a rescue egg is always affordable). Accrue first, as with eggCost.
+function Economy.eggRefusal(profile: PlayerProfile, onboarding: Net.OnboardingStatus?): string?
+	local cost = Economy.eggCost(profile, onboarding)
+	if profile.glow >= cost then
+		return nil
+	end
+	if profile.glow + math.floor(profile.stored) >= cost then
+		return "Collect first" -- the den's stored Glow covers it (review 11 nit 5)
+	end
+	local short = math.ceil(cost - profile.glow)
+	return `Need {short} more Glow`
 end
 
 -- Tier odds of the rescue egg's fixed table: Common, always.
@@ -1034,7 +1135,11 @@ end
 -- ordered oldest first (then by uid) so the client gets a stable list. `vaultSlots` is
 -- vaultCapacity(profile, extraVaultSlots): the saved slots plus the vault slot pass's while its
 -- perk is active (the server passes it; nil or a bad value counts as 0).
-function Economy.denState(profile: PlayerProfile, extraVaultSlots: number?): Net.DenState
+function Economy.denState(
+	profile: PlayerProfile,
+	extraVaultSlots: number?,
+	onboarding: Net.OnboardingStatus?
+): Net.DenState
 	local critters: { Critter } = {}
 	for _, critter in profile.critters do
 		table.insert(critters, table.clone(critter))
@@ -1052,8 +1157,11 @@ function Economy.denState(profile: PlayerProfile, extraVaultSlots: number?): Net
 		ratePerSecond = Economy.denRate(profile),
 		denLevel = profile.denLevel,
 		rebirths = profile.rebirths,
+		canRebirth = Economy.canRebirth(profile),
+		nextRebirthMultiplier = Economy.rebirthMultiplier(profile.rebirths + 1),
 		shieldUntil = profile.shieldUntil,
 		vaultSlots = Economy.vaultCapacity(profile, extraVaultSlots),
+		eggPrice = Economy.eggCost(profile, onboarding),
 		critters = critters,
 	}
 end
@@ -1072,12 +1180,39 @@ function Economy.canRebirth(profile: PlayerProfile): boolean
 	return false
 end
 
+-- Player-facing line for a refused rebirth. `reason` is applyRebirth's second result; anything
+-- else (or nil) reads as not eligible. Built here, never from client input.
+function Economy.rebirthRefusal(reason: string?): string
+	if reason == "a critter is locked" then
+		return "Wait until your critters are home"
+	elseif reason == "busy" then
+		return "Checking your den, try again in a moment" -- a second tap while the first is still being checked
+	end
+	return "Reach den level "
+		.. Config.Economy.maxDenLevel
+		.. " and own a "
+		.. Config.Economy.rebirthMinTier
+		.. " first"
+end
+
 -- Applies a rebirth: Glow and den level reset, critters kept, permanent multiplier and one
 -- extra vault slot gained. Critters on pads that no longer exist move to Inventory.
--- Returns false if the profile is not eligible.
-function Economy.applyRebirth(profile: PlayerProfile, now: number): boolean
+-- `isLocked(uid)` marks critters a raider is carrying: while any critter is locked the rebirth is
+-- refused and nothing changes. Returns false (and a reason) if the profile is not eligible.
+function Economy.applyRebirth(
+	profile: PlayerProfile,
+	now: number,
+	isLocked: ((uid: string) -> boolean)?
+): (boolean, string?)
 	if not Economy.canRebirth(profile) then
-		return false
+		return false, "not eligible"
+	end
+	if isLocked then
+		for uid in profile.critters do
+			if isLocked(uid) then
+				return false, "a critter is locked"
+			end
+		end
 	end
 	profile.glow = 0
 	profile.stored = 0
@@ -1092,7 +1227,7 @@ function Economy.applyRebirth(profile: PlayerProfile, now: number): boolean
 			critter.padIndex = nil
 		end
 	end
-	return true
+	return true, nil
 end
 
 return Economy

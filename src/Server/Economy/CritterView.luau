@@ -2,8 +2,7 @@
 --[[
 	CritterView (owner: economy agent): builds the world model for one critter.
 
-	The real-critter seam (P2.4). A species with imported ids in Shared/Data/CritterModels (mirrored
-	from Shared/Data/CritterModels) is drawn from its real model once `prefetch` has loaded it;
+	The real-critter seam (P2.4). A species with imported ids in Shared/Data/CritterModels is drawn from its real model once `prefetch` has loaded it;
 	every other species, and any species whose load failed or is still running, is drawn as the
 	procedural placeholder (a palette-colored shape sized by tier with a neon glow part on top).
 	Tier glow and particles, the four mutation effects and the name tag are then added the same
@@ -27,7 +26,10 @@
 	                                         (e.g. a real model finished loading)
 	  sourceFor(speciesId) -> Source         what build() draws right now
 	  prefetch(onReady)                      loads every real model in CritterModels in the
-	                                         background; onReady(speciesId) after each success
+	                                         background, a few at a time, retrying a failure;
+	                                         onReady({speciesId}) once per batch of arrivals
+	  Client: each loaded template is also copied (script-free, bottom-centre pivot, no effects)
+	  to ReplicatedStorage.CritterTemplates.<speciesId> for UI (ViewportFrame icons, hatch reveal).
 	  showcase(origin?, parent?) -> Model    Studio only: one critter of every tier in all five
 	                                         mutation states, for playtests
 ]]
@@ -38,6 +40,7 @@ local ReplicatedStorage = game:GetService("ReplicatedStorage")
 local RunService = game:GetService("RunService")
 
 local Shared = ReplicatedStorage.Shared
+local Config = require(Shared.Config)
 local Types = require(Shared.Types)
 local CritterCatalog = require(Shared.CritterCatalog) :: any
 local CritterModels = require(Shared.Data.CritterModels) :: any
@@ -54,6 +57,10 @@ local RIM_SCALE = 1.12 -- Moonlit shell size relative to the part it wraps
 -- Real model templates by species id: loaded once, cloned per critter.
 local templates: { [string]: Model } = {}
 local loading: { [string]: boolean } = {}
+local TEMPLATE_FOLDER = "CritterTemplates" -- ReplicatedStorage: a copy of each loaded template for UI
+local LOAD_CONCURRENCY = 4 -- real models loading at once
+local LOAD_RETRIES = 2 -- extra tries after a failed load
+local LOAD_RETRY_DELAY = 3 -- seconds before the first retry, doubled for the next
 
 local CritterView = {}
 
@@ -146,7 +153,8 @@ local function buildPlaceholder(species: CritterSpecies): Model
 end
 
 -- Makes a loaded asset safe and uniform: no scripts, anchored, no collisions, a PrimaryPart,
--- scaled to the tier's height, pivot at the bottom center of its bounds. False if it has no parts.
+-- scaled to the tier's height (a generated mesh: largest dimension = placeholder size, turned by
+-- its `yaw`), pivot at the bottom center of its bounds. False if it has no parts.
 local function prepareTemplate(model: Model, species: CritterSpecies): boolean
 	local largest: BasePart? = nil
 	for _, d in model:GetDescendants() do
@@ -170,15 +178,26 @@ local function prepareTemplate(model: Model, species: CritterSpecies): boolean
 	primary.CanTouch = true
 	primary.CanQuery = true
 
+	local ids = CritterModels[species.id]
+	local isMesh = CritterVisuals.source(ids) == "mesh"
 	local _, extents = model:GetBoundingBox()
-	local scale = CritterVisuals.fitScale(extents.Y, species.tier)
+	local scale = if isMesh
+		then CritterVisuals.fitMeshScale(extents.X, extents.Y, extents.Z, species.tier)
+		else CritterVisuals.fitScale(extents.Y, species.tier)
 	if scale ~= 1 then
 		model:ScaleTo(model:GetScale() * scale)
 	end
 	local center, size = model:GetBoundingBox()
-	setPivot(model, CFrame.new(center.Position - Vector3.new(0, size.Y / 2, 0)) * model:GetPivot().Rotation)
+	local pivot = CFrame.new(center.Position - Vector3.new(0, size.Y / 2, 0)) * model:GetPivot().Rotation
+	setPivot(model, pivot)
+	local yaw = CritterVisuals.yawRadians(ids)
+	if isMesh and yaw ~= 0 then
+		-- Turn the parts about the vertical axis through the pivot; the pivot keeps its heading, so
+		-- PivotTo(pad) faces the critter like a placeholder.
+		model:PivotTo(pivot * CFrame.Angles(0, yaw, 0))
+		setPivot(model, pivot)
+	end
 
-	local ids = CritterModels[species.id]
 	if ids and ids.animation and not model:FindFirstChildWhichIsA("Animator", true) then
 		local holder: Instance? = model:FindFirstChildWhichIsA("Humanoid", true)
 			or model:FindFirstChildWhichIsA("AnimationController", true)
@@ -205,7 +224,12 @@ local function loadTemplate(species: CritterSpecies, ids: any, source: string): 
 			model = container
 		end
 	else
-		local part = AssetService:CreateMeshPartAsync(`rbxassetid://{ids.mesh}`)
+		-- Box collision and automatic render detail: the part never collides, so skip the per-mesh
+		-- collision geometry (every clone, and Moonlit's shell, would otherwise carry it).
+		local part = AssetService:CreateMeshPartAsync(`rbxassetid://{ids.mesh}`, {
+			CollisionFidelity = Enum.CollisionFidelity.Box,
+			RenderFidelity = Enum.RenderFidelity.Automatic,
+		})
 		part.Name = `{species.id}_mesh`
 		if ids.texture then
 			part.TextureID = `rbxassetid://{ids.texture}`
@@ -443,6 +467,29 @@ local function applyEffects(model: Model, species: CritterSpecies, mutation: Mut
 	end
 end
 
+-- Mesh critters read dark at night: the tier PointLight sits inside the mesh, so its surface faces away
+-- from it. A soft moonlight PointLight just above the critter lights the top and sides (Config.CritterMesh).
+local function addFillLight(model: Model)
+	local root = model.PrimaryPart :: BasePart
+	if not root:IsA("MeshPart") then
+		return
+	end
+	local cfg = Config.CritterMesh
+	local _, extents = model:GetBoundingBox()
+	local rootHeight = model:GetPivot():PointToObjectSpace(root.Position).Y
+	local mount = Instance.new("Attachment")
+	mount.Name = "FillLightMount"
+	mount.Position = Vector3.new(0, extents.Y - rootHeight + cfg.fillLightHeight, 0)
+	mount.Parent = root
+	local l = Instance.new("PointLight")
+	l.Name = "FillLight"
+	l.Color = Color3.fromHex(cfg.fillLightColor)
+	l.Brightness = cfg.fillLightBrightness
+	l.Range = cfg.fillLightRange
+	l.Shadows = false
+	l.Parent = mount
+end
+
 local function addLabel(model: Model, species: CritterSpecies, mutation: Mutation)
 	local root = model.PrimaryPart :: BasePart
 	local _, extents = model:GetBoundingBox()
@@ -511,6 +558,7 @@ function CritterView.build(speciesId: string, mutation: Mutation): Model?
 	local model = if template then template:Clone() else buildPlaceholder(species)
 	model.Name = "Critter"
 	applyEffects(model, species, mutation)
+	addFillLight(model)
 	addLabel(model, species, mutation)
 	local ids = CritterModels[speciesId]
 	if template and ids and ids.animation then
@@ -519,23 +567,84 @@ function CritterView.build(speciesId: string, mutation: Mutation): Model?
 	return model
 end
 
-function CritterView.prefetch(onReady: (speciesId: string) -> ())
+-- Publishes a script-free copy of a loaded template for the client's UI.
+local function publishTemplate(speciesId: string, template: Model)
+	local folder = ReplicatedStorage:FindFirstChild(TEMPLATE_FOLDER)
+	if not folder then
+		folder = Instance.new("Folder")
+		folder.Name = TEMPLATE_FOLDER
+		folder.Parent = ReplicatedStorage
+	end
+	local old = folder:FindFirstChild(speciesId)
+	if old then
+		old:Destroy()
+	end
+	local copy = template:Clone()
+	copy.Name = speciesId
+	copy.Parent = folder
+end
+
+-- One load with retries (the asset service can fail for a moment); the last error comes back.
+local function loadWithRetry(species: CritterSpecies, ids: any, source: string): (Model?, any)
+	local lastError: any = "no model parts"
+	for attempt = 0, LOAD_RETRIES do
+		if attempt > 0 then
+			task.wait(LOAD_RETRY_DELAY * 2 ^ (attempt - 1))
+		end
+		local ok, result = pcall(loadTemplate, species, ids, source)
+		if ok and result then
+			return result, nil
+		end
+		lastError = if ok then "no model parts" else result
+	end
+	return nil, lastError
+end
+
+function CritterView.prefetch(onReady: (speciesIds: { string }) -> ())
+	local queue: { string } = {}
 	for speciesId, ids in CritterModels do
 		local source = CritterVisuals.source(ids)
-		local species = CritterCatalog.get(speciesId) :: CritterSpecies?
-		if species and source ~= "placeholder" and not templates[speciesId] and not loading[speciesId] then
+		if
+			CritterCatalog.get(speciesId)
+			and source ~= "placeholder"
+			and not templates[speciesId]
+			and not loading[speciesId]
+		then
 			loading[speciesId] = true
-			task.spawn(function()
-				local ok, result = pcall(loadTemplate, species, ids, source)
-				loading[speciesId] = nil
-				if ok and result then
-					templates[speciesId] = result
-					onReady(speciesId)
-				else
-					warn(`[CritterView] {speciesId} {source} failed to load, keeping the placeholder: {result}`)
-				end
-			end)
+			table.insert(queue, speciesId)
 		end
+	end
+	table.sort(queue) -- a stable order
+	local arrived: { string } = {}
+	local function flush()
+		local batch = arrived
+		arrived = {}
+		onReady(batch)
+	end
+	for _ = 1, math.min(LOAD_CONCURRENCY, #queue) do
+		task.spawn(function()
+			while true do
+				local speciesId = table.remove(queue)
+				if not speciesId then
+					return
+				end
+				local ids = CritterModels[speciesId]
+				local source = CritterVisuals.source(ids)
+				local species = CritterCatalog.get(speciesId) :: CritterSpecies
+				local template, err = loadWithRetry(species, ids, source)
+				loading[speciesId] = nil
+				if template then
+					templates[speciesId] = template
+					pcall(publishTemplate, speciesId, template)
+					table.insert(arrived, speciesId)
+					if #arrived == 1 then
+						task.delay(0.5, flush) -- one redraw for everything that arrives in the next half second
+					end
+				else
+					warn(`[CritterView] {speciesId} {source} failed to load, keeping the placeholder: {err}`)
+				end
+			end
+		end)
 	end
 end
 

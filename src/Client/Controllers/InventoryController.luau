@@ -53,7 +53,13 @@ function InventoryController.cardInfo(critter: any, rebirths: number): CritterCa
 			then Strings.format(Strings.critterRate, { rate = HudMath.abbreviate(rate) })
 			else Strings.critterNotPlaced
 	)
-	return { name = if s then s.name else "?", tier = if s then s.tier else nil, caption = table.concat(parts, ", ") }
+	return {
+		name = if s then s.name else "?",
+		tier = if s then s.tier else nil,
+		speciesId = critter.speciesId,
+		mutation = critter.mutation,
+		caption = table.concat(parts, ", "),
+	}
 end
 
 function InventoryController.start()
@@ -72,19 +78,33 @@ function InventoryController.start()
 			counts.Size = UDim2.new(1, -8, 0, 28)
 			counts.TextXAlignment = Enum.TextXAlignment.Left
 			counts.ZIndex = 10
-			status.Size = UDim2.new(1, -8, 0, 24)
+			status.Size = UDim2.new(1, -8, 0, 40)
+			status.TextWrapped = true
 			status.ZIndex = 10
+
+			-- "Moved!" shows for a moment; the pushes that follow a move must not wipe it at once.
+			local baseText = ""
+			local flashUntil = 0
+			local function flash(text: string)
+				status.Text = text
+				flashUntil = os.clock() + 2
+				task.delay(2.1, function()
+					if os.clock() >= flashUntil then
+						status.Text = baseText
+					end
+				end)
+			end
 
 			local function move(uid: string, placement: string, padIndex: number?)
 				Request.invoke(Net.Requests.PlaceCritter, function(_, ok)
-					status.Text = if ok == true then Strings.placeDone else Strings.placeFailed
+					flash(if ok == true then Strings.placeDone else Strings.placeFailed)
 				end, uid, placement, padIndex)
 			end
 
 			return function()
 				local state = DenController.getState()
 				for _, child in body:GetChildren() do
-					if child:IsA("Frame") then
+					if child:IsA("Frame") or child.Name == "BagHead" or child.Name == "DenHead" then
 						child:Destroy()
 					end
 				end
@@ -92,38 +112,64 @@ function InventoryController.start()
 					return
 				end
 				local usable = Economy.padCount(state.denLevel)
-				counts.Text = Strings.format(Strings.bagOwned, { n = tostring(#state.critters) })
-					.. "  "
-					.. Strings.format(Strings.denVault, {
-						used = tostring(InventoryMath.count(state.critters, "Vault")),
-						total = tostring(state.vaultSlots or 1),
-					})
+				local vaultUsed = InventoryMath.count(state.critters, "Vault")
+				local vaultTotal = state.vaultSlots or 1
+				local onSpots = InventoryMath.count(state.critters, "Pad")
 				local free = InventoryMath.firstFreePad(state.critters, usable)
 				local bag = InventoryMath.inPlacement(state.critters, "Inventory", tierOf)
-				if #bag == 0 then
-					status.Text = Strings.bagEmpty
+				-- One story per screen: the counts say where every critter is, the line under them says
+				-- what the bag is for (or why it is empty). Never "1 owned" above "nothing".
+				counts.Text = Strings.format(Strings.bagCounts, {
+					bag = tostring(#bag),
+					used = tostring(vaultUsed),
+					total = tostring(vaultTotal),
+					pads = tostring(onSpots),
+				})
+				if #bag > 0 then
+					baseText = Strings.bagHelp
+				elseif #state.critters > 0 then
+					baseText = Strings.bagEmptyOnSpots
+				else
+					baseText = Strings.bagEmptyNone
 				end
-				for i, critter in bag do
-					local row = Ui.card(body, "Row" .. i, i, 72)
+				if os.clock() >= flashUntil then
+					status.Text = baseText
+				end
+				local nextOrder = 1
+				if #bag > 0 then
+					local head = Ui.label(body, Ui.DISPLAY, Theme.type.label, Theme.color.gold)
+					head.Name = "BagHead"
+					head.LayoutOrder = nextOrder
+					head.Size = UDim2.new(1, -8, 0, 22)
+					head.TextXAlignment = Enum.TextXAlignment.Left
+					head.Text = Strings.bagBagHead
+					head.ZIndex = 10
+					nextOrder += 1
+				end
+				for _, critter in bag do
+					local i = nextOrder
+					nextOrder += 1
+					local row = Ui.card(body, "Row" .. i, i, 76)
 					local info = InventoryController.cardInfo(critter, state.rebirths or 0)
 					local tier = info.tier
 					if tier then
-						CritterCard.portrait(row, tier, 52).Position = UDim2.fromOffset(8, 10)
+						CritterCard.portrait(row, tier, 60, info.speciesId, info.mutation).Position =
+							UDim2.fromOffset(8, 8)
 					end
 					local title = Ui.label(row, Ui.BODY, 16)
 					title.Text = info.name
-					title.Size = UDim2.new(0.5, -72, 0, 22)
-					title.Position = UDim2.fromOffset(68, 8)
+					title.Size = UDim2.new(0.5, -80, 0, 22)
+					title.Position = UDim2.fromOffset(76, 8)
 					title.TextXAlignment = Enum.TextXAlignment.Left
 					title.ZIndex = 10
 					if tier then
-						local tag = CritterCard.tag(row, tier, 72)
-						tag.Position = UDim2.fromOffset(68, 32)
+						local tag = CritterCard.tag(row, tier, CritterCard.TAG_WIDTH)
+						tag.Position = UDim2.fromOffset(76, 34)
 					end
 					local sub = Ui.label(row, Ui.BODY, 12, Theme.color.inkMute)
 					sub.Text = info.caption
-					sub.Size = UDim2.new(0.5, -72, 0, 14)
-					sub.Position = UDim2.fromOffset(68, 52)
+					sub.Size = UDim2.new(0.5, -80, 0, 14)
+					sub.Position = UDim2.fromOffset(76, 55)
 					sub.TextXAlignment = Enum.TextXAlignment.Left
 					sub.ZIndex = 10
 
@@ -131,7 +177,12 @@ function InventoryController.start()
 					toPad.AnchorPoint = Vector2.new(1, 0.5)
 					toPad.Position = UDim2.new(0.75, -4, 0.5, 0)
 					toPad.ZIndex = 10
-					Ui.setButton(toPad, Strings.bagToPad, Ui.COLOR.go, free ~= nil)
+					Ui.setButton(
+						toPad,
+						if free ~= nil then Strings.bagToPad else Strings.bagSpotsFull,
+						Ui.COLOR.go,
+						free ~= nil
+					)
 					toPad.Activated:Connect(function()
 						if free ~= nil then
 							move(critter.uid, "Pad", free)
@@ -142,9 +193,62 @@ function InventoryController.start()
 					toVault.AnchorPoint = Vector2.new(1, 0.5)
 					toVault.Position = UDim2.new(1, -8, 0.5, 0)
 					toVault.ZIndex = 10
+					local vaultOpen = vaultUsed < vaultTotal
+					Ui.setButton(
+						toVault,
+						if vaultOpen then Strings.bagToVault else Strings.bagVaultFull,
+						Ui.COLOR.gold,
+						vaultOpen
+					)
 					toVault.Activated:Connect(function()
-						move(critter.uid, "Vault", nil)
+						if vaultOpen then
+							move(critter.uid, "Vault", nil)
+						end
 					end)
+				end
+				-- Critters already in the den (on a spot or in the Vault), so a child looking for the
+				-- critter they just placed finds it here too (fixlist 46).
+				local placed = {}
+				for _, c in state.critters do
+					if c.placement == "Pad" or c.placement == "Vault" then
+						table.insert(placed, c)
+					end
+				end
+				if #placed > 0 then
+					local head = Ui.label(body, Ui.DISPLAY, Theme.type.label, Theme.color.gold)
+					head.Name = "DenHead"
+					head.LayoutOrder = nextOrder
+					head.Size = UDim2.new(1, -8, 0, 22)
+					head.TextXAlignment = Enum.TextXAlignment.Left
+					head.Text = Strings.bagDenHead
+					head.ZIndex = 10
+					nextOrder += 1
+				end
+				for _, critter in placed do
+					local row = Ui.card(body, "Placed" .. nextOrder, nextOrder, 76)
+					nextOrder += 1
+					local info = InventoryController.cardInfo(critter, state.rebirths or 0)
+					local tier = info.tier
+					if tier then
+						CritterCard.portrait(row, tier, 60, info.speciesId, info.mutation).Position =
+							UDim2.fromOffset(8, 8)
+						local tag = CritterCard.tag(row, tier, CritterCard.TAG_WIDTH)
+						tag.Position = UDim2.fromOffset(76, 34)
+					end
+					local title = Ui.label(row, Ui.BODY, 16)
+					title.Text = info.name
+					title.Size = UDim2.new(1, -90, 0, 22)
+					title.Position = UDim2.fromOffset(76, 8)
+					title.TextXAlignment = Enum.TextXAlignment.Left
+					title.ZIndex = 10
+					local sub = Ui.label(row, Ui.BODY, 12, Theme.color.inkMute)
+					sub.Text = info.caption
+						.. " - "
+						.. (if critter.placement == "Vault" then Strings.bagDenVault else Strings.bagDenSpot)
+					sub.Size = UDim2.new(1, -90, 0, 14)
+					sub.Position = UDim2.fromOffset(76, 55)
+					sub.TextXAlignment = Enum.TextXAlignment.Left
+					sub.ZIndex = 10
 				end
 			end
 		end,

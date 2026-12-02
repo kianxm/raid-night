@@ -6,6 +6,8 @@
 
 local Controllers = script.Parent:WaitForChild("Controllers")
 
+require(script.Parent:WaitForChild("Ui"):WaitForChild("PadNav")).start() -- ButtonB closes panels
+
 for _, name in
 	{
 		"RevengeController", -- first: it must hear RevengeJoinStatus the moment a teleport lands
@@ -14,10 +16,12 @@ for _, name in
 		"MenuController", -- before the screens that register with it
 		"ShopController",
 		"InventoryController",
+		"RebirthController", -- before DenManageController: the Den panel attaches its button
 		"DenManageController",
 		"SettingsController",
 		"GearController",
 		"CritterIdleController",
+		"CritterLabelController",
 		"SoundController",
 		"RaidLogController",
 		"DenStatusController",
@@ -25,6 +29,7 @@ for _, name in
 		"RaidHudController",
 		"OnboardingController",
 		"OptInController",
+		"EventController", -- last: its pill sits against the left group, its panel registers with the menu
 	}
 do
 	local controller = require(Controllers:WaitForChild(name)) :: any

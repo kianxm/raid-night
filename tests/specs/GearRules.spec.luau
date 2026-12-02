@@ -25,6 +25,9 @@ local function use(overrides: { [string]: any }?): GearRules.Use
 		carrying = false,
 		trapped = false,
 		picking = false,
+		-- A copy with every switch on, so these specs do not depend on the launch default
+		-- (the lockpick ships off, DECISIONS 2026-11-30); pass `gear = NIL` for the real Config.
+		gear = { enabled = true, items = { lockpick = { enabled = true } } },
 	}
 	for key, value in overrides or {} do
 		(u :: any)[key] = if value == NIL then nil else value
@@ -173,6 +176,22 @@ tests["exploit: async charges run out, and a missing count means none"] = functi
 	expect.truthy((GearRules.canUse(use({ charges = 0 }))), "live use ignores charges")
 end
 
+tests["async charges: level 0 has none, and a mid-raid buy changes nothing until the next raid"] = function()
+	for _, id in { "grapple", "smoke", "decoy", "speedCoil", "lockpick" } do
+		expect.eq(GearRules.asyncCharges(id :: any, 0), 0, `{id} at level 0`)
+		expect.eq(GearRules.asyncCharges(id :: any, -1), 0, `{id} below 0`)
+		expect.eq(GearRules.asyncCharges(id :: any, 0 / 0), 0, `{id} NaN`)
+	end
+	-- Charges are counted once at raid start. A buy mid-raid is a later asyncCharges call that the
+	-- raid never makes: the count it holds stays what it was, and the next raid reads the new level.
+	local atStart = GearRules.asyncCharges("smoke", 0)
+	local afterBuy = GearRules.asyncCharges("smoke", 1)
+	expect.eq(atStart, 0, "unowned at raid start: no charge")
+	expect.eq(afterBuy, 1, "the next raid reads level 1")
+	expect.eq(GearRules.asyncCharges("smoke", 4), 1)
+	expect.eq(GearRules.asyncCharges("smoke", 5), 2, "an upgrade 4 to 5 counts from the next raid")
+end
+
 tests["grapple and lockpick need free hands; grapple and coil are refused while a trap holds you"] = function()
 	refused(use({ gearId = "grapple", carrying = true }), Reason.Carrying, "grapple carrying")
 	refused(use({ gearId = "lockpick", carrying = true }), Reason.Carrying, "lockpick carrying")
@@ -206,13 +225,43 @@ tests["Config.Gear.enabled = false refuses every gear use (SwitchedOff); launch 
 	refused(use({ gearId = "jetpack", gear = gearConfig(false, true) }), Reason.BadRequest, "ids are checked first")
 end
 
-tests["Config.Gear.items.lockpick.enabled = false refuses the lockpick only; launch default is on"] = function()
-	expect.eq(G.items.lockpick.enabled, true, "launch default")
+tests["Config.Gear.items.lockpick.enabled = false refuses the lockpick only; launch default is off"] = function()
+	expect.eq(G.items.lockpick.enabled, false, "launch default (DECISIONS 2026-11-30)")
+	refused(use({ gearId = "lockpick", gear = NIL }), Reason.SwitchedOff, "off by the committed default")
+	expect.truthy((GearRules.canUse(use({ gearId = "lockpick", gear = gearConfig(true, true) }))), "on in a copy")
 	refused(use({ gearId = "lockpick", gear = gearConfig(true, false) }), Reason.SwitchedOff, "lockpick off")
 	for _, id in { "grapple", "smoke", "decoy", "speedCoil" } do
 		expect.truthy((GearRules.canUse(use({ gearId = id, gear = gearConfig(true, false) }))), `{id} unaffected`)
 	end
 	expect.truthy(GearRules.switchedOn({ items = {} }, "lockpick"), "a missing switch reads as on")
+end
+
+tests["every item can be switched off alone, and the global switch turns all off (SwitchedOff)"] = function()
+	-- the shape GearSwitches.effective() hands in: a full items table with one override applied
+	local function overlay(all: any, offId: string?): any
+		local items = {}
+		for _, id in Profile.GEAR_IDS do
+			items[id] = { enabled = id ~= offId }
+		end
+		return { enabled = all, items = items }
+	end
+	for _, off in Profile.GEAR_IDS do
+		refused(use({ gearId = off, gear = overlay(true, off) }), Reason.SwitchedOff, `{off} switched off`)
+		expect.falsy(GearRules.switchedOn(overlay(true, off), off), `{off} reads off`)
+		for _, other in Profile.GEAR_IDS do
+			if other ~= off then
+				expect.truthy(
+					(GearRules.canUse(use({ gearId = other, gear = overlay(true, off) }))),
+					`{other} unaffected by {off}`
+				)
+				expect.truthy(GearRules.switchedOn(overlay(true, off), other), `{other} still on`)
+			end
+		end
+	end
+	for _, id in Profile.GEAR_IDS do
+		refused(use({ gearId = id, gear = overlay(false, nil) }), Reason.SwitchedOff, `{id} under the global switch`)
+		expect.falsy(GearRules.switchedOn(overlay(false, nil), id), `{id} reads off under all=off`)
+	end
 end
 
 -- Grapple ---------------------------------------------------------------------------------------

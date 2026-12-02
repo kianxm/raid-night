@@ -12,8 +12,6 @@
 local Players = game:GetService("Players")
 local RunService = game:GetService("RunService")
 
-local UserInputService = game:GetService("UserInputService")
-
 local Hud = script.Parent.Parent:WaitForChild("Hud")
 local Theme = require(script.Parent.Parent:WaitForChild("Ui"):WaitForChild("Theme"))
 local HudLayout = require(Hud:WaitForChild("HudLayout"))
@@ -36,10 +34,15 @@ local ownDen: Instance? = nil
 
 local function styleLabel(l: TextLabel)
 	l.BackgroundTransparency = 1
+	l.Text = ""
 	l.Font = FONT
 	l.TextColor3 = Theme.color.ink
 	l.TextScaled = true
 	l.Size = UDim2.fromScale(1, 1)
+	local limit = Instance.new("UITextSizeConstraint")
+	limit.MinTextSize = Theme.MIN_TEXT
+	limit.MaxTextSize = 20
+	limit.Parent = l
 end
 
 local function pill(parent: Instance, color: Color3): TextLabel
@@ -80,17 +83,17 @@ local function buildOwnChip()
 	local holder = Instance.new("Frame")
 	holder.Name = "OwnProtected"
 	holder.BackgroundTransparency = 1
-	-- Under the Glow panel (top-left, 74 px tall at y = 8), left edge clear of the thumbstick.
-	-- 200 px wide: the longer text stays about 15 px tall after TextScaled (150 px shrank it to ~12).
-	if HudLayout.mode(UserInputService.TouchEnabled, UserInputService.KeyboardEnabled) == "desktop" then
-		-- PC: bottom-left, stacked just above the Glow counter.
-		local d = HudLayout.DESKTOP
-		holder.AnchorPoint = Vector2.new(0, 1)
-		holder.Position = UDim2.new(0, d.inset, 1, -(d.inset + d.glowHeight + 8))
-	else
-		holder.Position = UDim2.fromOffset(HudLayout.PHONE.inset, HudLayout.PHONE.chipY)
-	end
+	-- Right of the Glow pill under the left stack (F24: the top left is empty now), 200 px wide: the
+	-- longer text stays about 15 px tall after TextScaled.
 	holder.Size = UDim2.fromOffset(200, 26)
+	local desktop = HudLayout.mode(Theme.touchEnabled(), Theme.keyboardEnabled()) == "desktop"
+	local function place()
+		local view = gui.AbsoluteSize
+		local g = HudLayout.leftGroup(if desktop then "desktop" else "phone", view.X, view.Y, 5)
+		holder.Position = UDim2.fromOffset(g.pill.x + g.pill.w + 8, g.pill.y + math.floor((g.pill.h - 26) / 2))
+	end
+	place()
+	gui:GetPropertyChangedSignal("AbsoluteSize"):Connect(place)
 	holder.Visible = false
 	holder.Parent = gui
 	ownChip = holder

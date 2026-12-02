@@ -94,8 +94,56 @@ tests["AnalyticsService requires neither DataService nor EscrowService"] = funct
 	)
 	local ended = source.functionBody(code, "AnalyticsService.sessionEnded") or ""
 	local logged = string.find(ended, 'AnalyticsService%.track%(player, "session_end"')
-	local forgot = string.find(ended, "sessions%[player%.UserId%] = nil")
+	local forgot
+	for position in string.gmatch(ended, "()sessions%[player%.UserId%] = nil") do
+		forgot = position -- the last one: forgotten after the log, pcall'd, whatever happens
+	end
 	expect.truthy(logged and forgot and (logged :: number) < (forgot :: number), "logged once, then forgotten")
+	expect.truthy(string.find(ended, "pcall%(function%(%)"), "its arithmetic is guarded")
+end
+
+tests["economy events draw on their own budget and a missing Player is counted apart"] = function()
+	local code = source.codeOnly(source.read(ANALYTICS))
+	local economy = source.functionBody(code, "AnalyticsService.economy") or ""
+	expect.truthy(string.find(economy, "allowed%(sessionFor%(player%.UserId%), false, true%)"), "economy bucket")
+	expect.truthy(string.find(code, "economyBudget = Analytics%.newEconomyBudget"), "created per session")
+	expect.truthy(string.find(code, "function AnalyticsService%.noPlayerCount"), "exposed beside droppedCount")
+	expect.truthy(count(code, "noPlayer %+= 1") >= 3, "track, step and economy count it")
+	local playerOf = source.functionBody(code, "playerOf") or ""
+	expect.truthy(
+		string.find(playerOf, "Analytics%.acceptPlayer%(player%.Parent == Players, sessions%[player%.UserId%] ~= nil%)"),
+		"a removed Player is accepted only while its session is open"
+	)
+end
+
+tests["the Studio-only AnalyticsTestHook reads the drop counters and sends nothing"] = function()
+	local code = source.codeOnly(source.read(ANALYTICS))
+	local hook = source.functionBody(code, "installTestHook") or ""
+	expect.truthy(string.find(hook, "if not RunService:IsStudio%(%) then%s*return"), "Studio only")
+	expect.truthy(string.find(hook, 'bindable%.Name = "AnalyticsTestHook"'), "named")
+	expect.truthy(string.find(hook, "dropped {dropped} noPlayer {noPlayer}", 1, true), "exposes both counters")
+	expect.falsy(string.find(hook, "RobloxAnalytics"), "sends nothing")
+end
+
+tests["the NotificationTestHook loss command accepts a defender who is not in the server"] = function()
+	local code = source.codeOnly(source.read("src/Server/Services/NotificationService.luau"))
+	local hook = source.functionBody(code, "testHook") or ""
+	expect.truthy(string.find(hook, 'command == "loss" or command == "resetDay"', 1, true), "absent ids allowed")
+	expect.falsy(string.find(hook, "local userId = player.UserId", 1, true), "userId no longer needs a Player")
+end
+
+tests["a revenge notification for an offline defender is logged on the raider"] = function()
+	local escrow = source.codeOnly(source.read(ESCROW_SERVICE))
+	expect.truthy(string.find(escrow, "raiderUserId = record%.raiderUserId"), "the loss report carries the raider")
+	local notes = source.codeOnly(source.read("src/Server/Services/NotificationService.luau"))
+	local body = source.functionBody(notes, "trackLoss") or ""
+	expect.truthy(string.find(body, "report%.raiderUserId"), "falls back to the raider")
+	expect.truthy(string.find(body, 'attributedTo = if onDefender then "Defender" else "Raider"'), "attributed")
+	expect.eq(
+		count(notes, 'track%("notification_sent", { userId = userId, category = "revenge"'),
+		0,
+		"no defender-only log"
+	)
 end
 
 tests["Escrow.luau knows nothing of analytics or notifications"] = function()

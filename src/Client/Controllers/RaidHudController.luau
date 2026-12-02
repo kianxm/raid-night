@@ -6,8 +6,8 @@
 	the server's endsAt, read against workspace:GetServerTimeNow()), what you are carrying, and
 	an arrow to the escape gate. When the raid ends it shows the outcome card.
 
-	Layout (landscape phone): top-right under the Roblox top bar, clear of the Glow panel
-	(top-left), the carried pill and toast (top-center) and the action column (bottom-right).
+	Layout (landscape phone): timer, goal line and arrow stacked top-center under the Roblox top bar,
+	clear of the Glow panel (top-left), the menu stack and the action column (right).
 	Display only: the server owns the timer, the gate and the outcome.
 ]]
 
@@ -27,6 +27,7 @@ local Ui = require(Raid:WaitForChild("Ui"))
 local HudLayout = require(Hud:WaitForChild("HudLayout"))
 
 local Theme = Ui.theme
+local PadNav = require(script.Parent.Parent:WaitForChild("Ui"):WaitForChild("PadNav"))
 local C = Theme.color
 local URGENT_SECONDS = 30
 local RESULT_SECONDS = 15 -- the card has buttons now, so it waits for a tap
@@ -36,7 +37,7 @@ local RaidHudController = {}
 local player = Players.LocalPlayer
 
 function RaidHudController.start()
-	local desktop = HudLayout.mode(UserInputService.TouchEnabled, UserInputService.KeyboardEnabled) == "desktop"
+	local desktop = HudLayout.mode(Theme.touchEnabled(), Theme.keyboardEnabled()) == "desktop"
 	local gui = Ui.screenGui("RaidHud", 2, player:WaitForChild("PlayerGui"))
 
 	-- Timer pill, top-center (RaidHud.dc.html): the clock in a night pill, urgent red under 30 s.
@@ -50,22 +51,31 @@ function RaidHudController.start()
 	-- Carried critter / objective line, under the timer.
 	local carryChip, carryLine = Theme.chip(gui, "RaidCarry", "", C.panelRaised, C.ink)
 	carryChip.AnchorPoint = Vector2.new(0.5, 0)
-	carryChip.Size = UDim2.fromOffset(if desktop then 380 else 300, 26)
+	carryChip.Size = UDim2.new(0.5, 0, 0, 28)
+	local carryCap = Instance.new("UISizeConstraint")
+	carryCap.MaxSize = Vector2.new(if desktop then 480 else 420, 28)
+	carryCap.Parent = carryChip
 	carryChip.Position = UDim2.new(0.5, 0, 0, 56)
 	carryChip.Visible = false
 
 	-- Arrow: a round chip whose caret rotates to point at the gate (top-right).
-	local arrowChip = Theme.panel(gui, "GateArrow", UDim2.fromOffset(74, 86), UDim2.new(1, -12, 0, 8))
-	arrowChip.AnchorPoint = Vector2.new(1, 0)
+	local arrowChip = Theme.panel(gui, "GateArrow", UDim2.fromOffset(92, 84), UDim2.new(0.5, 0, 0, 92))
+	arrowChip.AnchorPoint = Vector2.new(0.5, 0)
 	arrowChip.Visible = false
-	local arrow = Theme.text(arrowChip, 60, C.go)
-	arrow.Text = "^"
-	arrow.Size = UDim2.fromOffset(60, 60)
-	arrow.AnchorPoint = Vector2.new(0.5, 0)
-	arrow.Position = UDim2.new(0.5, 0, 0, 2)
+	-- Drawn arrow (Theme icon, points right): rotated as a whole so it never renders as a glyph.
+	local arrow = Instance.new("Frame")
+	arrow.Name = "Arrow"
+	arrow.BackgroundTransparency = 1
+	arrow.Size = UDim2.fromOffset(52, 52)
+	arrow.AnchorPoint = Vector2.new(0.5, 0.5)
+	arrow.Position = UDim2.new(0.5, 0, 0, 32)
+	arrow.Parent = arrowChip
+	local arrowGo = Theme.icon("arrow", arrow, C.go)
+	local arrowDim = Theme.icon("arrow", arrow, C.glow)
+	arrowDim.Visible = false
 	local dist = Theme.bodyText(arrowChip, Theme.type.label, C.go)
 	dist.Size = UDim2.new(1, -8, 0, 18)
-	dist.Position = UDim2.fromOffset(4, 64)
+	dist.Position = UDim2.fromOffset(4, 62)
 
 	-- Outcome card (RaidEscaped / RaidCaught): popup with a ribbon in the outcome's accent.
 	local result = Theme.panel(gui, "RaidResult", UDim2.fromOffset(300, 110), UDim2.fromScale(0.5, 0.3))
@@ -83,9 +93,11 @@ function RaidHudController.start()
 	local resultSub = Theme.text(result, Theme.type.numberSm + 10, C.go)
 	resultSub.Size = UDim2.new(1, -16, 0, 34)
 	resultSub.Position = UDim2.fromOffset(8, 62)
-	local resultStats = Theme.bodyText(result, Theme.type.label, C.inkDim)
-	resultStats.Size = UDim2.new(1, -16, 0, 18)
-	resultStats.Position = UDim2.fromOffset(8, 62)
+	resultSub.Size = UDim2.new(1, -16, 0, 30)
+	resultSub.TextColor3 = C.ink
+	local resultStats = Theme.bodyText(result, Theme.type.body, C.go)
+	resultStats.Size = UDim2.new(1, -16, 0, 22)
+	resultStats.Position = UDim2.fromOffset(8, 94)
 	resultStats.Visible = false
 
 	-- Buttons: primary on the right (Enter on PC), "My den" on the left (Esc on PC).
@@ -104,11 +116,29 @@ function RaidHudController.start()
 	denTitle.TextColor3 = C.ink
 	local againButton = cardButton("Again", Strings.raidAgain, C.lock, "Enter")
 	local backButton = cardButton("Back", Strings.raidBackToDen, C.go, "Enter")
+	-- "Find it in Critters" is a button too (fixlist 23): opens the Critters screen.
+	local bagButton = cardButton("Bag", Strings.menuBag, C.info, "")
+	bagButton.Visible = false
 
+	local onboarding: any = nil
+	-- The first-minutes hint pill sits where the timer and result title are: it steps aside for
+	-- the whole raid and while the result card is up.
+	local function blockHint(on: boolean)
+		if onboarding == nil then
+			onboarding = require(script.Parent:WaitForChild("OnboardingController"))
+		end
+		onboarding.setBlocked("raid", on)
+	end
 	local primary: (() -> ())? = nil
+	PadNav.register(result, function()
+		if primary then
+			primary()
+		end
+	end)
 	local keyConn: RBXScriptConnection? = nil
 	local function hideResult()
 		result.Visible = false
+		blockHint(false)
 		primary = nil
 		if keyConn then
 			keyConn:Disconnect()
@@ -123,6 +153,7 @@ function RaidHudController.start()
 	local lastLeft = 0
 	local lastStuds: number? = nil
 
+	local lastRevenge = false -- the raid that just ended was a revenge raid
 	local active: { raidId: string, endsAt: number, gate: Vector3?, critters: number, isRevenge: boolean }? = nil
 	local conn: RBXScriptConnection? = nil
 	local resultToken = 0
@@ -136,6 +167,27 @@ function RaidHudController.start()
 		timerPanel.Visible = false
 		carryChip.Visible = false
 		arrowChip.Visible = false
+		player:SetAttribute("RaidHudActive", nil)
+	end
+
+	-- Nearest critter still lying on a pad in the pocket (anchored parts named "Critter").
+	local function nearestCritter(from: Vector3): Vector3?
+		local best: Vector3? = nil
+		local bestD = math.huge
+		for _, model in workspace:GetChildren() do
+			if model:IsA("Model") and string.find(model.Name, "^Pocket%d") then
+				for _, part in model:GetChildren() do
+					if part:IsA("BasePart") and part.Name == "Critter" and part.Anchored then
+						local d = (part.Position - from).Magnitude
+						if d < bestD then
+							bestD = d
+							best = part.Position
+						end
+					end
+				end
+			end
+		end
+		return best
 	end
 
 	local function tick()
@@ -151,11 +203,13 @@ function RaidHudController.start()
 		local carrying = player:GetAttribute("CarryingSpecies")
 		local species = if type(carrying) == "string" and carrying ~= "" then CritterCatalog.get(carrying) else nil
 		carryLine.Text = if species
-			then species.name
+			then Strings.format(Strings.raidCarryingGo, { name = species.name })
 			elseif raid.isRevenge then Strings.raidRevengeGrab
-			elseif raid.critters > 0 then Strings.format(Strings.raidCritters, { n = tostring(raid.critters) })
+			elseif raid.critters == 1 then Strings.raidCritterOne
+			elseif raid.critters > 1 then Strings.format(Strings.raidCritters, { n = tostring(raid.critters) })
 			else Strings.raidFindCritter
-		arrow.TextColor3 = if species then C.go else C.inkDim
+		arrowGo.Visible = species ~= nil
+		arrowDim.Visible = species == nil
 
 		local gate = raid.gate
 		local camera = workspace.CurrentCamera
@@ -163,10 +217,21 @@ function RaidHudController.start()
 		if gate and camera and root and root:IsA("BasePart") then
 			arrowChip.Visible = true
 			local look = camera.CFrame.LookVector
-			arrow.Rotation = RaidMath.arrowDegrees(look, root.Position, gate)
-			local studs = (Vector3.new(gate.X, 0, gate.Z) - Vector3.new(root.Position.X, 0, root.Position.Z)).Magnitude
-			lastStuds = studs
-			dist.Text = Strings.format(Strings.gate, { dist = tostring(math.floor(studs)) })
+			-- Empty-handed: point at the nearest critter; carrying: at the gate.
+			local target = gate
+			local text = Strings.gate
+			if not species then
+				local critter = nearestCritter(root.Position)
+				if critter then
+					target = critter
+					text = Strings.critterDist
+				end
+			end
+			-- The icon points right at 0 degrees; arrowDegrees is 0 = straight ahead (up).
+			arrow.Rotation = RaidMath.arrowDegrees(look, root.Position, target) - 90
+			local flat = Vector3.new(target.X, 0, target.Z) - Vector3.new(root.Position.X, 0, root.Position.Z)
+			dist.Text = Strings.format(text, { dist = tostring(math.floor(flat.Magnitude)) })
+			lastStuds = (Vector3.new(gate.X, 0, gate.Z) - Vector3.new(root.Position.X, 0, root.Position.Z)).Magnitude
 		else
 			arrowChip.Visible = false
 		end
@@ -185,6 +250,11 @@ function RaidHudController.start()
 	denButton.Activated:Connect(function()
 		hideResult()
 	end)
+	bagButton.Activated:Connect(function()
+		local Menu = require(script.Parent:WaitForChild("MenuController")) :: any
+		hideResult()
+		Menu.show("Bag")
+	end)
 	againButton.Activated:Connect(function()
 		openAgain()
 	end)
@@ -194,9 +264,12 @@ function RaidHudController.start()
 			stop()
 			hideResult()
 			-- endsAt is server time; tick() compares it against workspace:GetServerTimeNow().
+			lastRevenge = isRevenge
 			active = { raidId = raidId, endsAt = endsAt, gate = gate, critters = critters, isRevenge = isRevenge }
 			timerPanel.Visible = true
 			carryChip.Visible = true
+			player:SetAttribute("RaidHudActive", true)
+			blockHint(true)
 			conn = RunService.Heartbeat:Connect(tick)
 			tick()
 		end
@@ -204,6 +277,10 @@ function RaidHudController.start()
 
 	RaidApi.raidEnded:Connect(function(payload: any)
 		stop()
+		-- The tutorial steal has its own FIRST STEAL moment (OnboardingController).
+		if payload.raidId == "tutorial" then
+			return
+		end
 		local escaped = payload.escaped == true
 		local species = if type(payload.speciesId) == "string" then CritterCatalog.get(payload.speciesId) else nil
 		local key = RaidMath.outcomeKey(payload.reason, escaped)
@@ -227,39 +304,81 @@ function RaidHudController.start()
 		resultRim.Color = C.night900
 		ribbon.BackgroundColor3 = accent
 		ribbonText.Text = Theme.upper(
-			if pending then Strings.raidPending elseif escaped then Strings.raidEscapedRibbon else Strings.raidCaught
+			if pending
+				then Strings.raidPending
+				elseif escaped then Strings.raidEscapedRibbon
+				elseif payload.reason == "Timeout" then Strings.raidRibbonTime
+				elseif payload.reason == "Retreat" or payload.reason == "Left" then Strings.raidRibbonLeft
+				elseif payload.reason == "Error" or payload.reason == "Escaped" then Strings.raidRibbonEnded
+				else Strings.raidCaught
 		)
-		resultSub.Text = if type(payload.glow) == "number" and payload.glow > 0
-			then Strings.format(Strings.raidGlow, { n = tostring(payload.glow) })
-			else ""
-		local hasSub = resultSub.Text ~= ""
-		resultSub.Visible = hasSub
-		-- Caught stats come from what the client already saw: distance to the gate and the clock.
-		local lastStud = lastStuds
-		local showStats = not good and lastStud ~= nil and not hasSub
-		resultStats.Visible = showStats
-		if showStats then
-			resultStats.Text = Strings.caughtGotTo
+		-- Plain words: where the critter went, then how much Glow.
+		local glow = if type(payload.glow) == "number" and payload.glow > 0 then payload.glow else 0
+		local glowText = tostring(math.floor(glow))
+		local subText, statsText = "", ""
+		if pending then
+			subText = if species
+				then Strings.format(Strings.raidInDen, { name = species.name })
+				else Strings.raidLandSoon
+			statsText = if glow > 0 then Strings.format(Strings.raidGlowPlain, { n = glowText }) else ""
+		elseif escaped then
+			subText = if species then Strings.format(Strings.raidInDen, { name = species.name }) else ""
+			statsText = if glow > 0
+				then Strings.format(
+					if species then Strings.raidGlowPlain else Strings.raidGlowOnlyLine,
+					{ n = glowText }
+				)
+				else ""
+		elseif payload.reason == "Left" then
+			subText = Strings.raidLeftWhy
+		elseif payload.reason == "Escaped" then
+			subText = Strings.raidNothingMoved
+		elseif lastStuds ~= nil then
+			-- Caught or out of time: what the client already saw (distance to the gate, the clock).
+			subText = Strings.caughtGotTo
 				.. " "
-				.. Strings.format(Strings.caughtDist, { n = tostring(math.floor(lastStud :: number)) })
+				.. Strings.format(Strings.caughtDist, { n = tostring(math.floor(lastStuds :: number)) })
 				.. "  |  "
 				.. Strings.caughtTimeLeft
 				.. " "
 				.. RaidMath.clock(lastLeft)
 		end
+		if lastRevenge then
+			statsText = if statsText ~= ""
+				then statsText .. " · " .. Strings.raidRevengeUsed
+				else Strings.raidRevengeUsed
+		end
+		resultSub.Text = subText
+		resultStats.Text = statsText
+		local hasSub = subText ~= ""
+		local showStats = statsText ~= ""
+		resultSub.Visible = hasSub
+		resultStats.Visible = showStats
 		-- Buttons: escaped / on its way gets "Back to my den"; anything else gets My den + Raid again.
 		backButton.Visible = good
 		denButton.Visible = not good
 		againButton.Visible = not good
-		backButton.AnchorPoint = Vector2.new(0.5, 1)
-		backButton.Position = UDim2.new(0.5, 0, 1, -Theme.space.s2)
-		backButton.Size = UDim2.new(1, -Theme.space.s4, 0, Theme.size.tapMin)
+		local withBag = good and species ~= nil
+		bagButton.Visible = withBag
+		bagButton.AnchorPoint = Vector2.new(0, 1)
+		bagButton.Position = UDim2.new(0, Theme.space.s2, 1, -Theme.space.s2)
+		bagButton.Size = UDim2.new(0.5, -12, 0, Theme.size.tapMin)
+		backButton.AnchorPoint = if withBag then Vector2.new(1, 1) else Vector2.new(0.5, 1)
+		backButton.Position = if withBag
+			then UDim2.new(1, -Theme.space.s2, 1, -Theme.space.s2)
+			else UDim2.new(0.5, 0, 1, -Theme.space.s2)
+		backButton.Size = if withBag
+			then UDim2.new(0.5, -12, 0, Theme.size.tapMin)
+			else UDim2.new(1, -Theme.space.s4, 0, Theme.size.tapMin)
 		denButton.Position = UDim2.new(0, Theme.space.s2, 1, -Theme.space.s2)
 		againButton.AnchorPoint = Vector2.new(1, 1)
 		againButton.Position = UDim2.new(1, -Theme.space.s2, 1, -Theme.space.s2)
-		local subH = if hasSub or showStats then 34 else 0
+		resultSub.Position = UDim2.fromOffset(8, 62)
+		resultStats.Position = UDim2.fromOffset(8, 62 + (if hasSub then 32 else 0))
+		local subH = (if hasSub then 32 else 0) + (if showStats then 26 else 0)
 		result.Size = UDim2.fromOffset(if desktop then 520 else 340, 100 + subH + Theme.size.tapMin)
 		result.Visible = true
+		blockHint(true)
 		resultToken += 1
 		local token = resultToken
 		task.delay(RESULT_SECONDS, function()

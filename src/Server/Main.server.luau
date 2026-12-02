@@ -19,6 +19,7 @@ end
 local Services = ServerScriptService:WaitForChild("Server"):WaitForChild("Services")
 
 local order = {
+	"FlagService", -- live kill switches; every gate below reads it
 	"DataService", -- profiles first; everything else reads them
 	"DenWorldService", -- map, den plots and spawns; IncomeService and RaidService build on it
 	"IncomeService",
@@ -28,6 +29,7 @@ local order = {
 	"RaidService",
 	"NotificationService",
 	"PurchaseService",
+	"EventService", -- night events (F23); reads profiles, raids and flags, so it comes last
 }
 
 for _, name in order do

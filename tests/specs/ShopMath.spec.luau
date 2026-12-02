@@ -59,4 +59,14 @@ tests["lantern claims a boost only on literal true"] = function()
 	expect.eq(ShopMath.lantern(5), nil, "not a table")
 end
 
+tests["wait: plain units, nil without a rate"] = function()
+	local w = ShopMath.wait(1500, 2) :: any
+	expect.eq(w.unit, "min", "750 s is minutes")
+	expect.eq(w.n, 13, "12.5 min rounds up")
+	expect.eq((ShopMath.wait(30, 2) :: any).unit, "sec", "short wait")
+	expect.eq((ShopMath.wait(7200, 1) :: any).unit, "hr", "long wait")
+	expect.eq(ShopMath.wait(100, 0), nil, "no rate")
+	expect.eq(ShopMath.wait(0, 5), nil, "nothing missing")
+end
+
 return tests

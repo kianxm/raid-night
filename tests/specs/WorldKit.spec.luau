@@ -23,6 +23,7 @@ local MANIFEST = {
 	"pad",
 	"plaza",
 	"rock_cluster",
+	"shop_stall",
 	"shrub",
 	"trap_alarm_moth",
 	"trap_net",
@@ -122,10 +123,10 @@ end
 
 -- Budget -------------------------------------------------------------------------------------------
 
-tests["den world parts: 18 at level 1, 41 at 30 pads (no next-pad marker)"] = function()
-	expect.eq(WorldKit.denWorldParts(6), 18)
-	expect.eq(WorldKit.denWorldParts(29), 41)
-	expect.eq(WorldKit.denWorldParts(30), 41)
+tests["den world parts: 19 at level 1, 42 at 30 pads (no next-pad marker)"] = function()
+	expect.eq(WorldKit.denWorldParts(6), 19)
+	expect.eq(WorldKit.denWorldParts(29), 42)
+	expect.eq(WorldKit.denWorldParts(30), 42)
 end
 
 tests["every den level, full of critters, fits the den and map budgets"] = function()
@@ -147,10 +148,61 @@ end
 
 tests["the worst case main map: 8 dens at 30 pads, 30 critters each"] = function()
 	local map = WorldKit.mapCost(30, 30)
-	expect.eq(WorldKit.denCost(30, 30).parts, 105)
-	expect.eq(map.parts, 11 + 8 * 105)
+	expect.eq(WorldKit.denCost(30, 30).parts, 106)
+	expect.eq(map.parts, 11 + 8 * 106)
 	expect.eq(map.lights, 12, "4 street lamps + 8 den lanterns, no pad lights")
-	expect.eq(map.guis, 8 * 31, "a sign per den and a name tag per critter")
+	expect.eq(map.guis, 8 * 32, "a sign and a shop board per den and a name tag per critter")
+end
+
+tests["the shop stall: an Anchor piece in every den, on the street in frame, clear of the rest"] = function()
+	local stall = WorldKit.Pieces.shop_stall
+	expect.eq(stall.role, "Anchor")
+	expect.eq(stall.parts, 1)
+	expect.eq(stall.artParts, 5)
+	expect.falsy(stall.keepAnchor)
+	expect.eq(WorldKit.partsOf("shop_stall"), 1)
+	expect.eq(WorldKit.partsOf("shop_stall", true), 6)
+	expect.eq(WorldKit.denCost(30, 30).parts, 106)
+	local half = L.stallSize / 2
+	-- Outside its own den's border and past the front row of pads, in front of the spawn's view.
+	expect.truthy(L.stallZ - L.stallDepth / 2 > L.plotSize / 2 + 2, "stall stands on the street")
+	expect.truthy(math.abs(L.stallX) + half < L.plotSpacing / 2, "stall stays in its den's lane")
+	-- Clear of the tutorial den that stands beside it.
+	local gapX = math.abs(L.stallX - L.tutorialX) - half - L.tutorialRadius
+	local gapZ = math.abs(L.stallZ - L.tutorialZ) - L.stallDepth / 2 - L.tutorialRadius
+	expect.truthy(gapX >= 2 or gapZ >= 2, "stall crowds the tutorial den")
+	for plot = 1, L.plotCount do
+		local x, z = Plots.toWorld(plot, L.stallX, L.stallZ)
+		expect.eq(Plots.plotAt(x, z), nil, `stall {plot} is in a den`)
+		expect.truthy(math.sqrt(x ^ 2 + z ^ 2) > L.plazaRadius + half, `stall {plot} on the plaza`)
+		for other = 1, L.plotCount do
+			local cx, cz = Plots.center(other)
+			local dx = math.max(math.abs(x - cx) - L.plotSize / 2 - half, 0)
+			local dz = math.max(math.abs(z - cz) - L.plotSize / 2 - L.stallDepth / 2, 0)
+			expect.truthy(dx > 0 or dz > 0, `stall {plot} overlaps den {other}`)
+		end
+		local lampZ = L.rowOffset - L.plotSize / 2 - 4
+		for _, lamp in { { -1, -1 }, { -1, 1 }, { 1, -1 }, { 1, 1 } } do
+			local d = math.sqrt((x - lamp[1] * L.plotSpacing) ^ 2 + (z - lamp[2] * lampZ) ^ 2)
+			expect.truthy(d > 6, `stall {plot} on a street lamp`)
+		end
+		for _, spot in WorldKit.PropSpots do
+			expect.truthy(math.sqrt((x - spot.x) ^ 2 + (z - spot.z) ^ 2) > 8, `stall {plot} crowds {spot.piece}`)
+		end
+		-- In the spawn camera's view: ahead of the spawn along its facing, within the frame's width.
+		expect.truthy(L.stallZ - L.spawnZ <= 70 and math.abs(L.stallX) <= 20, "stall in view from the spawn")
+	end
+end
+
+tests["the stall, the lamps and the budget: the worst case map with the stall"] = function()
+	local map = WorldKit.mapCost(30, 30)
+	expect.eq(map.parts, 11 + 8 * 106)
+	expect.truthy(map.parts <= B.mapParts, `{map.parts} parts`)
+	expect.truthy(map.lights <= B.mapLights, "lamp lights: 4 street + 8 den lanterns")
+	expect.eq(map.lights, 12)
+	local art = WorldKit.mapCost(30, 30, true)
+	expect.truthy(art.parts <= B.mapPartsWithArt, `with art: {art.parts} parts`)
+	expect.truthy(WorldKit.denCost(30, 30, true).parts <= B.denPartsWithArt)
 end
 
 tests["costs clamp silly inputs"] = function()
