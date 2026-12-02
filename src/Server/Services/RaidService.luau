@@ -108,8 +108,10 @@ local Escrow = require(Shared.Escrow)
 local Net = require(Shared.Net)
 local Plots = require(Shared.Plots)
 local RaidRules = require(Shared.RaidRules)
+local MoveWatch = require(Shared.MoveWatch)
 local Types = require(Shared.Types)
 local WorldKit = require(Shared.WorldKit)
+local StudioFlags = require(script.Parent.Parent.StudioFlags)
 local DataService = require(script.Parent.DataService)
 local EscrowService = require(script.Parent.EscrowService)
 local DenWorldService = require(script.Parent.DenWorldService) :: any
@@ -172,6 +174,8 @@ local LIMIT_WINDOW_SECONDS = 10
 local RaidService = {}
 
 local holds: { [Player]: Hold } = {}
+-- Every player's server-sampled movement, for the grab approach check (MoveWatch).
+local moves: { [Player]: { watch: MoveWatch.Watch, root: BasePart } } = {}
 local carries: { [Player]: Carry } = {}
 -- "<ownerUserId>:<uid>" -> who holds it, while carried or in escrow. Also counts steals in
 -- flight from the owner's den (any at all refuses a grab: PostLossSafety) and toward the pair limit.
@@ -347,7 +351,7 @@ local lockdownBlocks = Lockdown.blocks
 -- The kill switch (decision D-002). The only place this service reads Config.Flags. A revenge
 -- also needs `asyncRaids`.
 local function liveAllowed(isRevenge: boolean): boolean
-	return (Escrow.canStartTransfer(Config.Flags, "Live", isRevenge))
+	return (Escrow.canStartTransfer(StudioFlags.killSwitches(), "Live", isRevenge))
 end
 
 -- The player's active live revenge (P1.9b), from MatchmakingService's server state only. An error
@@ -362,6 +366,73 @@ local function liveRevengeOf(player: Player): RaidRules.LiveRevenge?
 end
 
 -- Also returns the revenge token's raidId when this grab is a revenge on the den's owner.
+-- Samples the player's root part into MoveWatch. A new root part (respawn) starts a fresh watch.
+local function sampleMove(player: Player)
+	local root = rootOf(player)
+	if not root then
+		-- The root is briefly missing (respawn, streaming): keep the old watch. A later, new root does
+		-- not inherit it (see below); the same root coming back is compared with its last position.
+		return
+	end
+	local now = os.clock()
+	local pos = root.Position
+	local entry = moves[player]
+	if entry == nil or entry.root ~= root then
+		-- A new root that has not been through placement (RaidService.characterPlaced replaces this
+		-- entry with the server-anchored watch): its position is the client's, so no grab is allowed
+		-- from it at all. The block lifts only when placement builds the real watch (fail closed).
+		local watch = MoveWatch.new(pos.X, pos.Z, now)
+		MoveWatch.block(watch, math.huge)
+		moves[player] = { watch = watch, root = root }
+		return
+	end
+	MoveWatch.step(entry.watch, pos.X, pos.Z, now)
+end
+
+-- The server moves this player (grapple, pocket entry or exit): the client's own leg up to now is
+-- sampled and charged first, then the watch shifts by exactly what the server moved (the Lockdown
+-- pattern), so a server move never launders a teleport the client made before it.
+function RaidService.serverMove(player: Player, move: () -> ())
+	sampleMove(player)
+	local root = rootOf(player)
+	local before = if root then root.Position else nil
+	move()
+	local entry = moves[player]
+	if entry and root and before and entry.root == root then
+		local after = root.Position
+		MoveWatch.shift(entry.watch, after.X - before.X, after.Z - before.Z)
+	end
+end
+
+-- DenWorldService just put a new character at the den spawn (server placement): anchor a fresh
+-- watch there, blocked for the spawn grace. Samples after this are charged to the client.
+function RaidService.characterPlaced(player: Player)
+	local root = rootOf(player)
+	if not root then
+		return
+	end
+	local now = os.clock()
+	local watch = MoveWatch.new(root.Position.X, root.Position.Z, now)
+	MoveWatch.block(watch, now + Config.LiveRaid.spawnGraceSeconds)
+	moves[player] = { watch = watch, root = root }
+end
+
+-- The server placed this player at their den (plot assignment, after the move): the watch
+-- follows without a charge. Only used where the move already happened.
+function RaidService.serverMoved(player: Player)
+	local entry = moves[player]
+	local root = rootOf(player)
+	if entry and root and entry.root == root then
+		MoveWatch.rebase(entry.watch, root.Position.X, root.Position.Z, os.clock())
+	end
+end
+
+local function sampleMoves()
+	for _, player in Players:GetPlayers() do
+		sampleMove(player)
+	end
+end
+
 local function checkGrab(player: Player, plot: number, padIndex: number): (boolean, string?, Critter?, string?)
 	local ownerUserId, ownerProfile = ownerOf(plot)
 	local revengeRaidId = RaidRules.liveRevengeAgainst(liveRevengeOf(player), ownerUserId)
@@ -387,6 +458,7 @@ local function checkGrab(player: Player, plot: number, padIndex: number): (boole
 		inFlightForPair = forPair,
 		lastLiveLossAt = if ownerUserId and lastLoss[ownerUserId] then lastLoss[ownerUserId].at else nil,
 		distance = if pad and root then (root.Position - pad.Position).Magnitude else math.huge,
+		recentJump = if moves[player] then MoveWatch.recentJump(moves[player].watch, os.clock()) else false,
 		now = os.time(),
 	})
 	return ok, reason, critter, if ok then revengeRaidId else nil
@@ -522,6 +594,7 @@ function RaidService.requestGrab(player: Player, plot: any, padIndex: any): (boo
 	if plot < 1 or plot > Plots.Layout.plotCount then
 		return false, "BadRequest"
 	end
+	sampleMove(player) -- a teleport since the last tick counts before this grab is judged
 	local ok, reason, critter = checkGrab(player, plot, padIndex)
 	local _, ownerProfile = ownerOf(plot)
 	if not ok or not critter or not ownerProfile then
@@ -542,6 +615,16 @@ end
 
 function RaidService.cancelGrab(player: Player)
 	holds[player] = nil
+end
+
+-- Sample-then-check, like the grab path: did this player's movement jump (a teleport, not a walk)
+-- lately? The current position is charged first, so a teleport made since the last 10 Hz sample
+-- counts. EventService refuses wisp pickups to a player who did (and when this call errors).
+-- false when nothing is sampled for them.
+function RaidService.recentJump(player: Player): boolean
+	sampleMove(player)
+	local entry = moves[player]
+	return entry ~= nil and MoveWatch.recentJump(entry.watch, os.clock())
 end
 
 function RaidService.isCarrying(player: Player): boolean
@@ -661,7 +744,7 @@ local function escape(player: Player, carry: Carry)
 			RaidEvents.liveEnded(player, escaped, speciesId, os.clock() - carry.startedAt)
 		end
 		if escaped then
-			RaidEvents.succeeded(raiderUserId, raidId) -- the count and the opt-in prompt (P2.7)
+			RaidEvents.succeeded(raiderUserId, raidId, isRevenge) -- the count and the opt-in prompt (P2.7)
 		end
 	end)
 end
@@ -770,7 +853,7 @@ function RaidService.onAsyncEscape(run: AsyncRaid.Escape): RaidRules.EscapeOutco
 		pcall(IncomeService.refresh, player)
 	end
 	if outcome.escaped then
-		RaidEvents.succeeded(run.raiderUserId, run.raidId) -- credited only; a pending escape is not counted
+		RaidEvents.succeeded(run.raiderUserId, run.raidId, run.isRevenge) -- credited only; a pending escape is not counted
 	end
 	local said = if status == "Committed"
 		then `moved {outcome.speciesId or "no critter"} and {outcome.glow} Glow`
@@ -913,6 +996,7 @@ end
 
 local function onPlayerRemoving(player: Player)
 	holds[player] = nil
+	moves[player] = nil
 	windows[player] = nil
 	lastLoss[player.UserId] = nil -- the den is freed; the next owner starts clean
 	local carry = carries[player]
@@ -952,7 +1036,10 @@ function RaidService.start()
 
 	IncomeService.setCritterLock(isLocked)
 	Players.PlayerRemoving:Connect(onPlayerRemoving)
-	DenWorldService.onPlotAssigned(function(_player: Player, plot: number)
+	DenWorldService.onCharacterPlaced(RaidService.characterPlaced)
+	MatchmakingService.setServerMove(RaidService.serverMove)
+	DenWorldService.onPlotAssigned(function(player: Player, plot: number)
+		RaidService.serverMoved(player)
 		guard("den attributes", function()
 			refreshDen(plot)
 		end)
@@ -966,6 +1053,10 @@ function RaidService.start()
 		function(player: Player, delta: Vector3)
 			-- Shift the last sample by exactly the server's push: the next sample then charges the
 			-- client for what it moved, and never for what the server moved.
+			local entry = moves[player]
+			if entry then
+				MoveWatch.shift(entry.watch, delta.X, delta.Z)
+			end
 			local carry = carries[player]
 			if carry then
 				carry.lastPos += delta
@@ -990,15 +1081,18 @@ function RaidService.start()
 	end
 	AsyncRaid.start({
 		rootOf = rootOf,
+		serverMove = RaidService.serverMove,
 		isCarryingLive = RaidService.isCarrying,
 		raidEnded = raidEnded,
 		remotes = remotes :: Folder,
 		onEscape = RaidService.onAsyncEscape,
+		revengeTokenOpen = EscrowService.revengeTokenOpen,
 	})
 	-- Gear (P2.10). A throw here must never stop raids.
 	local gearStarted, gearError = pcall(Gear.start, {
 		remotes = remotes :: Folder,
 		rootOf = rootOf,
+		serverMove = RaidService.serverMove,
 		liveAllowed = function(): boolean
 			return liveAllowed(false)
 		end,
@@ -1031,6 +1125,7 @@ function RaidService.start()
 			carryClock = 0
 			guard("holds", stepHolds)
 			guard("lockdown", Lockdown.step)
+			guard("moves", sampleMoves)
 			guard("carries", stepCarries)
 		end
 		if promptClock >= PROMPT_TICK then

@@ -1,0 +1,28 @@
+# First-timer run 04 (screen tour after F24 restyle)
+Setup: Play, Device Simulator ON, ViewportSize 801x413 touch, fresh mock profile (ServerStorage attribute StudioMemoryProfiles = true, set in Studio session only, not src/). No GDD/code read. Tap mapping used: tool (x,y) = (AbsPos centre x + 47, centre y). Plain HUD buttons by instance_path did NOT open the Shop here; real pixel taps did.
+Tablet: not run in this run (brief asked for phone screen tour).
+
+## Time to first reward
+Hatch card on screen in first frame. Hatched Sock Moth (Common, +2 Glow/s) then Collect gave 22 Glow. Tool latency makes seconds unreliable; first Glow in the bank about 25-30 s of tool time, child estimate ~15 s.
+
+## Screens
+### 01 spawn (first-timer-04-01-spawn.jpg) yes: one big "Hatch it!" button, gear top right visible.
+### 02 hatch (first-timer-04-02-hatched.jpg) yes: "COMMON / Sock Moth / +2 Glow/s / Free egg: always Common / Nice!".
+### 03 Raid portal (first-timer-04-03-raid-portal.jpg) reads: mostly yes. Opened by a stray tap on the Raid button. "Pick a den / Dens close to your power / No dens to raid right now" (empty, no hint what to do next, "your power" is jargon). Close: red button with a white diagonal-cross icon that reads like a "%" or bandage, not a clear X; Refresh is a text button. Panel is wide and covers Odds, Buy Egg, Collect and the jump button; no scroll needed (empty).
+### 04 Shop (first-timer-04-04-shop.jpg, 04-05-shop-scrolled.jpg) yes, with caveats. "Night egg / Need 28 more Glow / Buy 50 Glow" clear. Scrolls: yes, a yellow "More" pill with a down arrow shows at the bottom, scroll works. Close: same "%"-like red icon at top right. "Den level 1 / Need 478 more Glow" button text is cut by the More pill. After scroll: a section with "Nothing to show right now" (empty block), "Raid gear: Grapple Get 2.5K Glow / Smoke bomb 1.5K Glow" (a child may not know what Grapple/Smoke bomb do; no description).
+### 05 Critters/Bag (first-timer-04-06-critters.jpg) NO. Header "1 owned  Vault 0/1" with body "Nothing in your bag": a child just hatched a critter and sees "1 owned" and "Nothing" in one glance. "Vault 0/1" is unexplained (and the vault is not shown anywhere on the HUD). Panel title says Critters, body says bag, menu button says Critters (naming drift). Large empty panel, no scroll cue (nothing to scroll). Close: same "%"-looking red X.
+### 06 Den (first-timer-04-07-den.jpg, 04-08-den-scrolled.jpg) mostly yes. "Your den / Tap a critter, then a pad" is a clear instruction; Sock Moth tile with COMMON badge and 2/s reads well; "Critter spots 1/6  Vault 0/1  Bag 0" is a dense line. The Den uses "spots" in the counter, "pad" in the instruction and "Empty" tiles: three words for one thing. Scrolls: yes, "More" pill, but the tiles are cut by the pill and the To Bag / To Vault buttons are only reachable after scroll (below the fold). Both buttons look grey/disabled with no reason given, and "Vault" is never explained. Close: same "%"-like X.
+### 07 Raid Log (first-timer-04-09-raid-log.jpg) yes, plain: "No raids yet", "To my den" button. Nothing explains what a raid is or that raiders will appear here; huge empty panel. Not scrollable (empty, no cue). Close: "%"-like X. The tutorial hint pill is visible behind the panel top edge.
+### 08 Settings (first-timer-04-10-settings.jpg, 04-11-settings-scrolled.jpg) yes. Gear is icon-only at top right, no word; opens with a real pixel tap (mouse tool (809,-29), which lands on the gear in the topbar inset; instance_path tap and tool y>=0 did not open it, so real-touch behaviour of the gear is unconfirmed but the geometry is a 54x54 button clear of the controls). Title reads "Settings" everywhere (no "Options" string found in any PlayerGui text: naming fixed). Music 60% / Sound effects 80% bars and "Reduced motion  Off" toggle: "Reduced motion" is a phrase a 9-year-old may not know (no explanation line). Scrolls: yes, "More" pill, and the third row is half hidden under it at first. Close: same "%"-like X.
+### 09 Odds panel (first-timer-04-12-odds.jpg, 04-13-odds-scrolled.jpg) partly. Opened by tapping the Odds chip. Title "Egg odds", "Every outcome, every time." is vague. Every tier lists percentage and Glow/s range, with colour badges: good. But dense: small body text, long critter name lists, and the abbreviation line "Com Common, Unc Uncommon, Leg Legendary, Myth Mythic" is needed because the chip uses Com/Unc/Leg/Myth. "(10% each)", "(12.5% each)" is maths a 9-year-old may skip. Scrolls: yes ("More" pill; it overlaps the Uncommon row text). Close X is here too (same "%"-like icon), and is smaller on the right edge, off the panel corner. Panel is narrower and leaves the right buttons uncovered.
+
+## First-timer-02 follow-ups
+- Options vs Settings: fixed. Only "Settings" appears (panel ribbon). The gear has no label.
+- Bag "owned" vs "empty": NOT fixed. Critters panel shows "1 owned  Vault 0/1" over "Nothing in your bag" while Den shows the critter on a spot.
+- Pad / vault wording: not consistent. Den says "Critter spots 1/6" and "Tap a critter, then a pad" and tiles "Empty"; vault is never explained anywhere ("Vault 0/1", "To Vault").
+
+## Close affordance (all panels)
+Every panel has a red rounded button top right 44x44 with a white diagonal-cross glyph that reads as "%" or a bandage rather than an X. It is easy to find, but the symbol is unclear. Scroll cue ("More" + arrow pill) is present on Shop, Den, Settings, Odds. It sits over content and, in Shop and Den, partly covers a button/tile.
+
+## Not done
+Tablet size: not run. Raid-portal with rows and Raid-log with rows: not seen (empty only). Real touch gesture scrolling not tested (mouse wheel used).

@@ -5,8 +5,8 @@
 	    lune run tools/sim/onboarding.luau
 
 	Deterministic. It runs the REAL src/Shared modules (Economy, Profile, CritterCatalog); a row
-	only swaps Config.Onboarding.buyEggPrice (a price at or above eggPrice(1) means no discount,
-	which is the "before" row). Every starter Common is played once (the rescue egg rolls them with
+	only swaps Config.Onboarding.buyEggPrice (a price at or above eggPrice(1) means no discount;
+	the first row uses the real eggPrice(1) as that baseline). Every starter Common is played once (the rescue egg rolls them with
 	equal chance, Economy.rollSpecies), so "mean" is the expected time over the free critter.
 
 	Timing models (seconds; the player buys the moment banked + stored Glow covers the price):
@@ -31,8 +31,9 @@ local MODELS = {
 	{ name = "studio", hatch = 45, collect = 69, buyOverhead = 9, steal = 27 },
 }
 
--- 150 = no discount (the "before" row: not below eggPrice(1)). The header prints Config's value.
-local PRICES: { number } = { 150, 40, 50, 60, 75 }
+-- Discounted onboarding egg prices. The "no discount" baseline row (the real eggPrice(1)) is
+-- prepended once Config and Economy are loaded, see below.
+local DISCOUNTS: { number } = { 10, 40, 50, 60, 75 }
 
 local function deepCopy(t: any): any
 	if type(t) ~= "table" then
@@ -153,6 +154,10 @@ print(
 print("")
 print("| price | model | buyEgg @1 Glow/s | stealHome @1 | @2 | @3 | stealHome mean | worst | paid |")
 print("| --- | --- | --- | --- | --- | --- | --- | --- | --- |")
+local PRICES: { number } = { probe.Economy.eggPrice(1) }
+for _, d in DISCOUNTS do
+	table.insert(PRICES, d)
+end
 for _, price in PRICES do
 	local M = loadShared(price)
 	for _, model in MODELS do

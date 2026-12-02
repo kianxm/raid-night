@@ -10,8 +10,9 @@ that vault under `Games/Raid Night/`.
 ```bash
 claude --agent producer
 ```
-Then say "build the next feature". The producer reads `BOARD.md`, `features.json` and the
-latest note in `handoff/`, and stops at the four gates for you.
+Then say "run the build". The producer works through `features.json` on its own, decides open
+questions from the playbook and records them in `DECISIONS.md`, and stops only when it is time
+for you to play the game (Gate C). It never publishes, pushes or spends Robux.
 
 ## Where things are
 | File or folder | What it is |

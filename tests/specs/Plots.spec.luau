@@ -223,4 +223,19 @@ tests["pushOutside leaves someone already outside where they are"] = function()
 	expect.eq(z, cz + L.plotSize)
 end
 
+tests["every wisp spot is on the plaza and at least 6 studs from PlazaSpawn"] = function()
+	local spots = Plots.wispSpots()
+	expect.eq(#spots, L.wispSpotCount)
+	for index, spot in spots do
+		local distance = math.sqrt(spot.x * spot.x + spot.z * spot.z)
+		expect.truthy(distance < L.plazaRadius, `spot {index} inside plazaRadius`)
+		expect.truthy(distance >= 6, `spot {index} clear of PlazaSpawn`)
+		expect.eq(Plots.plotAt(spot.x, spot.z), nil, `spot {index} is not inside a den`)
+		for other = index + 1, #spots do
+			local dx, dz = spot.x - spots[other].x, spot.z - spots[other].z
+			expect.truthy(math.sqrt(dx * dx + dz * dz) > 4, "spots do not overlap")
+		end
+	end
+end
+
 return tests

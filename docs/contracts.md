@@ -26,7 +26,7 @@ sections for what you touch. Update this page in the same commit as any contract
 Profile storage: ProfileStore store `PlayerProfiles`, key `Player_<userId>` (`DataService.luau`).
 
 Optional `PlayerProfile.raidLogSeenAt` (unix seconds): when the player last opened their raid
-log, written by DataService when `GetRaidLog` is answered. Missing = never; no migration.
+log, written by DataService when `GetRaidLog` is answered with `markSeen == true`. Missing = never; no migration.
 `DataService.markRaidLogSeen(userId, now)` writes it: server `os.time()` only, forward only, a
 non-finite `now` is ignored, and only on a profile loaded in that server (`Profile.markRaidLogSeen`).
 It never changes the `RaidLogSeenAt` attribute, which keeps its load-time value all session.
@@ -61,14 +61,29 @@ Studio-only memory and test profiles (decision D-019, details in `DataService.lu
   plus stored Glow, then a confirmed save; refused while no helper is registered, P2.8b),
   `"show"` and `"release"`. Soak and test raids use test ids against test ids only; never a
   test id against a real account in DataStore mode (it would really move that player's critter).
+- **Save-failure hooks** (F01, boolean ServerStorage attributes, read only when
+  `RunService:IsStudio()`; a live server never reads them). `StudioFailNextLoad = true`: the next
+  player load in `onPlayerAdded` behaves as if `StartSessionAsync` errored (warns, kicks with
+  `MESSAGE_LOAD_FAILED`, no session or profile exists), logs
+  `[DataService] STUDIO TEST HOOK: StudioFailNextLoad injected a load failure for <userId>`, and the
+  attribute clears itself after that one use. `StudioSaveNow = true`: calls `:Save()` once on every
+  active held session (players and test sessions), logs `STUDIO TEST HOOK: StudioSaveNow saving N
+  held session(s)`, and clears itself. If another server holds the lock, that save ends the session
+  without writing (ProfileStore only edits data while `MetaData.ActiveSession` is this server's
+  JobId and `SessionLoadCount` matches), and a player is kicked with `MESSAGE_SESSION_LOST`.
 - **Escrow playtest switches** (P1.1, ServerStorage attributes, read only when
-  `RunService:IsStudio()`): `StudioAsyncRaids = true` makes `EscrowService.canStartTransfer`
-  count `asyncRaids` as on (the master `raids` switch still applies), and
+  `RunService:IsStudio()`): `StudioAsyncRaids = true` makes `StudioFlags.asyncRaidsOn()` (`src/Server/StudioFlags.luau`) true, so
+  `EscrowService.canStartTransfer`, `GetRaidTargets`, `AsyncRaid.startRaid`, live revenge and the live-grab
+  kill switch all count `asyncRaids` as on (the master `raids` switch still applies; never outside Studio), and
   `StudioEscrowPause = "<checkpoint>"` (an Escrow checkpoint name such as `"deliveredDebit"`)
   holds any escrow drive at that step, so a playtest can stop the server mid-transfer.
   Clearing the attribute resumes the drive; the server closing, or 2 minutes, stops it with an
   error instead, so the paused step is never finished from that server and recovery finishes it
   on the next load (#114). A live server never reads either.
+- **Client UI test switches** (F15 fix 1, ReplicatedStorage attributes, read only when `RunService:IsStudio()` by
+  `Theme.studioFlag`; a live server never reads them): `StudioInputMode = "PC" | "Gamepad"` forces the input kind
+  (HUD mode, key caps, pad glyphs; the HUD layout is chosen at client load, so set it before Play; glyphs follow live),
+  `StudioReduceMotion = true` forces Reduce Motion in the running client.
 
 Profile writes outside a session (P1.1): `DataService.updateOffline` runs one `UpdateAsync` on
 `Player_<userId>` that lands only while ProfileStore's `MetaData.ActiveSession` is empty, runs
@@ -76,8 +91,10 @@ Profile writes outside a session (P1.1): `DataService.updateOffline` runs one `U
 and `RobloxMetaData`. It never takes a session lock (so it never makes a server release and kick
 its player). Messages (`DataService.sendMessage`) are `{ topic, data }` tables in ProfileStore's
 queue in the same key; `DataService.onMessage(topic, fn)` receives them where the profile is
-loaded. Topics: `EscrowDebit` with `data = { raidId }`, a wake-up for an async debit (the
-escrow record decides; repeats and late ones change nothing).
+loaded. Topics: `EscrowDebit` with `data = { raidId }`, a wake-up for an async debit, and
+`EscrowCredit` with `data = { raidId }`, sent by a server that saved a record Debited when the
+raider is not loaded there; the raider's server clears its parked/retry state for the raid and
+drives it (the escrow record decides; repeats and late ones change nothing).
 
 **Never change the store name or the key format.** ProfileStore would find no save under the
 new name and hand every player a fresh template. Everyone silently starts over: the old saves
@@ -122,6 +139,9 @@ profile loaded in its own server (`DataService.getProfile`), never on another se
 | `receipts` | `{ [string]: PurchaseReceipt }?` (`productId`, `at`) | none granted | `hasReceipt`, `recordReceipt`, `MAX_RECEIPTS` (100) | P2.8 |
 | `eventPasses` | `{ [string]: number }?` (event id -> granted at) | none owned | `hasEventPass`, `grantEventPass` | P2.8 |
 | `accessories` | `{ [string]: number }?` (accessory id -> count) | none owned | `accessoryCount`, `grantAccessory` | P2.8 |
+| `moonShards` | `number?` (the night event wallet; whole number >= 0) | 0 | `Events.shards`; written only by `DataService.grantEventShards` / `buyEventItem` | F23 |
+| `eventBuys` | `{ [string]: number }?` (`"<eventId>/<itemId>"` -> purchases made) | none | `Events.bought` | F23 |
+| `eventShardsToday` | `{ day: number, amount: number }?` (`day` = `floor(now / 86400)`, UTC) | none | `Events.shardsToday` | F23 |
 
 - **Onboarding.** `Profile.new` (the ProfileStore template) is the only place that sets a Phase 2
   field: `onboarding = { step = 0 }`, so a new save starts it. `step` counts the steps of
@@ -197,6 +217,10 @@ leave. Handlers never let an error reach the client.
 | `Net.Requests.GetOnboarding` | `() -> Net.OnboardingStatus?` | 3 | `Profile.onboardingStatus`. Same bounded wait as GetSettings |
 | `Net.Requests.AckOnboarding` | `(stepId) -> boolean` | 3 | `Profile.acknowledgeOnboarding`: only a `"Client"` step, and only the next one. true = recorded now, or already behind the player (or onboarding is over); false = refused |
 | `Net.Pushes.OnboardingChanged` | `(Net.OnboardingStatus)` | | Sent to the player after every step they complete, by a server event or an ack |
+| `Net.Requests.BuyEgg` | `() -> Critter?` | 10 per 10 s | No arguments. The server picks the price and the roll. nil = refused; when Glow is short it first fires `Net.Pushes.EggRefused` with a reason. After the debit, the onboarding `buyEgg` step, analytics, the hatch/place steps and the den push all run inside one `pcall`, so none of them can turn a sale into nil. `EggRefused` says "Collect first" when stored Glow covers the price |
+| `Net.Requests.Rebirth` | `() -> (boolean, string?)` | 2 per 10 s | No arguments, so the client sends no amount. IncomeService runs `Economy.applyRebirth` with RaidService's critter lock as `isLocked` (every carried critter and every critter in an escrow that has not settled refuses it), after accruing. Before that it asks `EscrowService.hasOpenEscrow(userId)` (the player's shared `Open_` index plus each entry's record, `Escrow.rebirthBlockers`: only a step this player still owes blocks, i.e. defender with record Pending, raider with record Debited, or a record-less entry younger than 15 min; other entries are ignored with a warn naming the raidId; works across servers; yields; a gate refusal is cached 30 s per player and the cache only short-circuits refusals; a missing critter lock also refuses; registered with `IncomeService.setRebirthGate`). An unreadable index, no registered gate or a request already running for the player refuses with the "home" reason (fail closed), so a double tap rebirths once. true = done: Glow, stored Glow and den level reset (pads back to 6; critters on lost pads go to the bag, then auto-place), critters and gear kept, `rebirths` +1 and `vaultSlots` +1; `DenChanged` follows. false = refused, nothing changed, with a reason from `Economy.rebirthRefusal`: `"Reach den level 50 and own a Legendary first"` (not eligible, including a repeat: den level is 1 after the first) or `"Wait until your critters are home"` (a critter is locked), or `"Checking your den, try again in a moment"` (a second tap while the first is still being checked); no reason for a rate limit or unloaded profile. After success the handler logs `rebirth` and the Glow sink `Rebirth` (banked Glow lost) and DenGlow sink `DenRebirth` (stored Glow lost) inside `pcall`, then asks DataService to save now (`saveNow`, off the request thread; the autosave is the fallback) |
+| `Net.Requests.UpgradeDen` | `() -> (boolean, string?)` | 5 per 10 s | No arguments. The server picks the price (`Economy.upgradeCost(profile.denLevel)`), checks banked Glow and debits in one call. true = den level +1. false = refused, nothing spent, with a reason built on the server (`Economy.denUpgradeRefusal`): `"Need N more Glow"` (`N = math.ceil(cost - glow)`) or `"Max level"`; no reason for a rate limit or unloaded profile. Analytics and the den push after success are wrapped in `pcall`, so an error there never turns an upgrade into false |
+| `Net.Pushes.EggRefused` | `(reason: string)` | | BuyEgg was refused for lack of Glow: `"Need N more Glow"`, or `"Collect first"` when the den's stored Glow covers the price (`Economy.eggRefusal`). BuyEgg itself still returns nil |
 
 `Net.Settings` is `{ musicVolume, sfxVolume, reducedMotion }`, every field present.
 `Net.OnboardingStatus` is `{ step, nextStepId?, complete }`: `step` as saved (all 6 for a save from
@@ -245,8 +269,8 @@ Schema: `src/Shared/Analytics.luau` (pure, tested in `Analytics.spec`). Sender:
   `AnalyticsService.trackNotification(event, fields)` for NotificationService's `track`. A userId
   must be a player in this server: Roblox logs every event on a Player.
 - **Fields are closed.** `Analytics.validate` refuses an unknown event or field, a missing field, a
-  wrong type, a string outside its enum, an `id` that is not a short server identifier
-  (`^%a[%w_]*$`, at most 32), and NaN, infinite, negative, out-of-range or non-whole numbers. No
+  wrong type, a string outside its enum (`product` is one: `Analytics.PRODUCTS`, the
+  `Config.Purchases` pass and product keys plus `unknown`, built at load), and NaN, infinite, negative, out-of-range or non-whole numbers. No
   field carries a user id, a name, a raidId or player-typed text; the Player is the only identity.
 - **Shape on the wire.** One number (`value`) and at most three custom fields
   (`CustomField01..03`), rendered `"<Label> - <value>"`; numbers shown in a field are bucketed so no
@@ -266,8 +290,14 @@ Schema: `src/Shared/Analytics.luau` (pure, tested in `Analytics.spec`). Sender:
   every debit that took Glow, Live or Async, logs a `DenRaided` sink on the defender when they are
   in the server that saved it, and the credit a `RaidLoot` source on the raider when they are
   (EscrowService, after the record save, fire-and-forget).
-- **Budget.** Per player a burst of 20, then 15 a minute (`Analytics.take`), under Roblox's
-  120 + 20 x CCU per minute; `session_end` and `purchase` skip it.
+- **Budget.** Per player, two buckets (`Analytics.take`), together 20 a minute, under Roblox's
+  120 + 20 x CCU per minute: events and funnel steps a burst of 20 then 10 a minute; economy events
+  their own bucket, a burst of 10 then 10 a minute (auto-collect alone logs 6 flows a minute) (`Analytics.newEconomyBudget`), so cheap events
+  cannot starve them. `session_end` and `purchase` skip both. `AnalyticsService.droppedCount()`
+  counts budget drops; `noPlayerCount()` counts events for a player not in this server.
+- **Offline defenders.** `raided_offline` and a revenge `notification_sent` are logged on the
+  raider when the defender is not in the server (`attributedTo` `Raider`; `LossReport.raiderUserId`).
+  The `DenRaided` sink is not: the defender's balance is unknown there, so it is skipped.
 - **Studio.** Roblox records nothing from Studio. Set the ServerStorage boolean attribute
   `StudioAnalyticsLog` to `true` to make the server call the API and print every accepted call
   (`[Analytics] ...`); without it Studio sends and prints nothing. Refusals always warn.
@@ -281,13 +311,14 @@ Schema: `src/Shared/Analytics.luau` (pure, tested in `Analytics.spec`). Sender:
 | `raid_portal_opened` | targetsOffered; revengeAvailable | matchmaking (GetRaidTargets) |
 | `raid_started` | targetPower; mode `Async`/`Live`, revenge | raid |
 | `raid_ended` | glow; escaped, tierTaken (tier or `None`), durationSeconds, mode | raid |
-| `raided_offline` | glowLost; tierLost, revenge, attributedTo | EscrowService, Async debit saved |
+| `raided_offline` | glowLost; tierLost, revenge, attributedTo | EscrowService, Async debit saved that moved a critter or Glow |
 | `raid_log_opened` | entriesSinceLastVisit | DataService.markRaidLogSeen |
 | `revenge_started` | hoursSinceRaided; fromNotification, mode | raid |
-| `notification_sent` | (count); category, result `Sent`/`Throttled` | notifications |
+| `notification_sent` | (count); category, result `Sent`/`Throttled`/`Capped`, attributedTo `Defender`/`Raider` | notifications |
 | `notification_join` | (count); category | notifications |
-| `optin_prompted` / `optin_result` | (count); trigger / accepted | notifications |
-| `purchase` | price (Robux); product (server key) | economy (PurchaseService) |
+| `optin_prompted` / `optin_result` | (count); trigger / accepted | notifications. `accepted` is an upper bound (the client reads `CanPromptOptInAsync() == false` after the prompt, so a throttled player also counts); the true opt-in rate needs Open Cloud send results (not built) |
+| `purchase` | price (Robux; the receipt's CurrencySpent when present); product (server key) | economy (PurchaseService) |
+| `purchase_refused` | (count); product (server key or `unknown`), reason `off`/`product`/`restricted`/`policy_unknown`/`cap`/`owned`/`event`/`other` | PurchaseService, a receipt canGrant refused (not in Appendix A; row in design/ANALYTICS.md) |
 | `rebirth` | count; daysSinceJoin (from `createdAt`) | economy |
 | `session_end` | sessionSeconds; raids (started), steals (escapes with a critter) | DataService / AnalyticsService on leave |
 
@@ -311,8 +342,9 @@ MarketplaceService confirms. Economy flows: Glow source `Collect`; Glow sinks `E
 `GearUpgrade`; DenGlow source `DenOfflineIncome` (the offline gap, when the first accrue of a load
 pays it) and `DenIncome` (online income summed inside the Glow-factor helper and logged before each
 collect and at the leave, not per accrue); DenGlow sink `DenCollect`. `RaidLoot` and `DenRaided`
-are EscrowService's. `rebirth` and the `Rebirth` sink wait for the rebirth request, which is not
-served yet (D-026's escrow check first).
+are EscrowService's. IncomeService logs `rebirth` (count, days since join) and the Glow sink `Rebirth`
+(banked Glow lost) and the DenGlow sink `DenRebirth` (den-stored Glow lost) once per rebirth (F25); a zero amount logs nothing.
+Night events (F23) add the `MoonShards` currency and three flows; see Night events.
 
 ## Notification opt-in remotes (P2.7c, D-059)
 
@@ -323,6 +355,7 @@ additive remotes in `ReplicatedStorage.Remotes`:
 | Remote | Shape | Limit / 10 s | Rules |
 | --- | --- | --- | --- |
 | `Net.Pushes.PromptNotificationOptIn` | RemoteEvent, no payload | | Sent to the raider right after their first successful raid when the 30-day rule allows. At most one pending per player. The client checks `CanPromptOptInAsync`, calls `PromptOptIn`, then reports |
+| `Net.Pushes.OpenRevenge` | RemoteEvent `(raidId: string)` | | Sent once after the profile loads when the join's `LaunchData` is `revenge:<raidId>` AND that player's own profile still holds the live revenge token (`NotificationService.checkLaunch`: not spent, not expired, pair limit). Forged, stale, someone else's or malformed data sends nothing (a `warn` for a revenge-shaped one). The client opens the revenge screen for that raid; the revenge itself still goes through `JoinRevengeServer`, which checks again. The block lists are not applied at launch (the log opens; the Revenge tap is refused as `Unavailable` if blocked). `notification_join` is logged here, after the check passes, once per join. Only while `Flags.notifications` is on |
 | `Net.Requests.ReportOptInResult` | RemoteEvent `({ shown: boolean, accepted: boolean })` | 3 | Accepted only while a push is pending for that player (cleared on use or leave). `NotificationRules.cleanOptInReport`: both booleans, `accepted` needs `shown`; malformed is ignored and the prompt stays pending. `shown = true` saves `promptedAt` (30-day clock) and logs `optin_result`; `shown = false` clears the pending prompt, saves nothing |
 
 `optin_prompted` is logged at the push. Nothing new is persisted.
@@ -360,6 +393,8 @@ additive remotes in `ReplicatedStorage.Remotes`:
   `storedUpdatedAt` as they were.
 - `Net.DenState.ratePerSecond` and `storageCap` are unboosted (`denRate`, `storageCap`).
   Showing a boosted rate would be a contract change.
+- `Net.DenState.canRebirth` and `nextRebirthMultiplier` (F25, additive): `Economy.canRebirth(profile)` (den level `Config.Economy.maxDenLevel` and a critter of `rebirthMinTier` or better) and `Economy.rebirthMultiplier(rebirths + 1)`. The client shows the Rebirth button only while `canRebirth` is true; a carried critter can still refuse the request, so handle the reason. The multiplier now is `1 + rebirths * Config.Income.rebirthMultiplierStep`.
+- `Net.DenState.eggPrice` (F04 fix, additive): what the next Buy Egg costs this player now, `Economy.eggCost(profile, onboardingStatus)`; 0 is the free rescue egg. The client shows it and never computes a price. The same number is the Player attribute `EggPrice` (display only), refreshed on every den push and on every `OnboardingChanged`.
 - `Net.DenState.vaultSlots` (P2.8c, additive): the Vault slots the player can fill now,
   `Economy.vaultCapacity(profile, extra)`: saved `vaultSlots` (1 + rebirths) plus 1 while the vault
   slot pass's perk is active (owned, purchases on, policy known unrestricted). Critters already in
@@ -420,7 +455,13 @@ Each arrow is two single-key writes; every step is idempotent by `raidId`
    `appliedTransfers` entry, so it stays idempotent. It skips `RaidRules.recordIncoming`
    entirely: no shield, no revenge token, no `pairRaidsToday` increment (the raider's pair slot
    is not used up) and no "escaped" incoming raid-log entry. A Live debit that takes only Glow,
-   and every Async debit, empty or not, still records all four.
+   and every Async debit that is not on a shielded den, empty or not, still records all four.
+   An Async, non-revenge debit landing while `now < defender.shieldUntil` (review 08: another
+   server's escape may have shielded the den since the raid started) takes no critter and no
+   Glow, skips `recordIncoming` (the shield is not extended; no token, pair count or log entry)
+   and still writes its `appliedTransfers` entry, so it is idempotent. A revenge Async debit
+   ignores the shield, as at the start. The raider's credit is then empty (D-033 pattern: no
+   critter, no Glow, nothing recorded) and the escape shows as nothing moved.
 6. The raider's side of an Async credit (P1.3d). `Escrow.creditRaider` on an Async record that
    moved something (a critter or Glow) also records, in the same write as its `appliedTransfers`
    entry and from the record and the credit only:
@@ -497,7 +538,15 @@ record afresh. It runs on either party's load, with the parties loaded in that s
   and returns nil (that server's recovery delivers it). Then `Debited` as above.
   `Escrow.debitDefender` is idempotent by raidId, so a debit delivered twice, late, or by two
   servers lands once, and its daily loss rule is judged where it lands.
-- `Debited`, raider loaded: credit, then `Committed`.
+- Live `Pending`, defender NOT loaded (left or server closed after the debit saved but before the
+  record did): `Store.readAbsentDebit` (optional; `DataService.readSaved`: a plain `GetAsync`
+  that ignores ProfileStore's `ActiveSession`, so a dead or live server's lock cannot strand it; no lock, no
+  write, no retry; `"held"` only when the profile is loaded here or in Memory mode) reads the defender's saved
+  entry for the raid. A saved entry proves the debit under any lock: only a lock holder's save writes it. An entry -> `Debited`, then
+  credited if the raider is loaded. No entry, loaded here, or no save: left as is, never voided (an absent
+  defender proves nothing). `needFor` routes such a record to the raider's server, which keeps retrying.
+- `Debited`, raider loaded: credit, then `Committed`. A server that saves `Debited` while the raider
+  is not loaded there sends the raider's profile an `EscrowCredit` wake-up.
 
 Retrying `EscrowService.transferLive` (P0.5): call again with IDENTICAL arguments (raidId,
 raider, defender, critterUid, glowRequested, isRevenge, liveBaseRate). Once a record is stored,
@@ -535,22 +584,45 @@ memory instead, so test ids never reach a real pool.
 | Structure | Key | Value | TTL |
 | --- | --- | --- | --- |
 | Sorted map `Pool_<band>` per `Matchmaking.powerBand` | userId | `Matchmaking.encodeEntry` array; sortKey `lastActiveAt` | `Config.Matchmaking.activeWithinSeconds` |
-| Hash map `RaidLocks` | defender userId | `{ raiderUserId, raidId, released? }` | `Config.Raid.lockTtlSeconds` (released: 10 s) |
+| Hash map `RaidLocks` | defender userId | `{ raiderUserId, raidId, released?, shieldUntil? }` | `Config.Raid.lockTtlSeconds` (360 s: duration + stream-in + escrow worst case; the escape refreshes it). Released: the shield's remaining time (at least 10 s) when the lock carries one, else 10 s |
 | Hash map `Presence` | userId | `{ jobId, placeId, at }` | 2.5 x `Config.Matchmaking.presenceRefreshSeconds` |
 
 - Only offline dens are listed: an entry is written when a leave snapshot saves and removed
   when the player's profile loads again.
 - One raider per defender: `MatchmakingService.acquireLock` / `releaseLock` are single
-  `UpdateAsync` calls (`Matchmaking.lockAfterAcquire` / `lockAfterRelease`). A retry with the same
+  `UpdateAsync` calls (`Matchmaking.lockCheck` / `lockAfterRelease`). A retry with the same
   raidId keeps the lock; an unreadable lock counts as held. Acquire refuses while
   `Config.Flags.raids` is off and fails closed during a MemoryStore backoff; release is never gated.
+- The async-escape shield is kept in the lock value: `releaseLock(defender, raidId, shieldUntil?)`
+  stores `shieldUntil` (never lowered) with a TTL of its remaining time, so `acquireLock(...,
+  isRevenge)` on any server refuses `"Shielded"` until it ends, unless the raid is a revenge (whose
+  lock carries the shield on). `refreshLock` gives a holder's own lock a fresh TTL when its escape
+  starts. `acquireLock` returns the shield the lock carries as a third value; `AsyncRaid` keeps it and
+  releases every end (escape, timeout, tag, retreat, left, failed entry, shutdown) with
+  `max(carried, outcome.shieldUntil)`, so a revenge raid that does not escape leaves the shield in
+  `RaidLocks` for its remaining time. The lock/pool shield may run past the profile's one for an
+  escape that moved nothing (an empty debit on a shielded den still reports now + the shield).
+  `Escrow.debitDefender` is the backstop for a record that lands anyway.
+- `MatchmakingService.getPresence(userId) -> (Presence?, ok)`: `ok = false` means the read failed
+  or was skipped (backoff, storage undecided), so nil is "unknown", not "offline". `ok = true` with
+  nil is a real "no row". StartRaid fails closed on `ok ~= true`.
 - `Net.Requests.GetRaidTargets` returns `{}` unless `Config.Flags.raids` and `asyncRaids` are
   on. Rows: revenge targets first (`Matchmaking.revengeTargets`: any power band, at most
   `Config.Matchmaking.maxRevengeTargets`, pair limit counts), then `pickCandidates`.
   `RaidTarget.revengeRaidId` is set on revenge rows (pass it to StartRaid); `topTier` is the
   highest tier on the den's pads. No row ever shows exact Glow.
 - Blocked players never match, either direction: the raider's reported list, and each target's
-  snapshot `blockedUserIds`. A target whose snapshot cannot be read is not shown.
+  snapshot `blockedUserIds`. A target whose snapshot cannot be read is not shown. Exception: a
+  revenge ignores the target's list (the original raider cannot block their way out of revenge);
+  the revenger's own list still refuses it. This holds on the portal row, `StartRaid` and live.
+  The raider's own list is the session report, else the raider's last snapshot list
+  (`Matchmaking.ownBlockList`). Unreadable fails closed: the portal shows no rows; `StartRaid`
+  answers `Unavailable`.
+- Reporting (F19): no remote and no stored report. The Raid Log's Report card hands off to Roblox's
+  own report flow and collects nothing. Its Block button calls `SetCore("PromptBlockPlayer")` only
+  for a player in this server; the new list reaches the server through `ReportBlocked`. Blocks made
+  on a Roblox profile outside the game apply from the next join (the list is read on join). Log
+  rows are never hidden, and there is no game-side hide list.
 - `Net.Requests.ReportBlocked` (RemoteEvent, `{ number }`): distinct positive whole userIds, at
   most `Config.Matchmaking.maxBlockedUserIds`; anything else is ignored.
 - Limits per 10 s: `Net.Limits.GetRaidTargets` 3 (and one call at a time per player),
@@ -566,13 +638,14 @@ Live revenge (P1.9): join the server of the raider who robbed you while they are
   state only: `Escrow.canStartTransfer(Config.Flags, "Live", true)` (so `raids` and
   `asyncRaids`), then `Matchmaking.liveRevengeToken` on the caller's own profile (token held,
   unexpired, not self, the live pair limit `min(maxRaidsPerPairPerDay, maxStealsPerPairPerDay)`
-  not reached), and no block either way (session reports, else snapshot lists; unreadable
-  refuses as `Busy`). Raider in this server: the caller lands at once. Otherwise
+  not reached), and the REVENGER's own block list not naming the target (session report, else
+  snapshot list; unreadable refuses as `Busy`). The target's list is ignored: the original raider
+  cannot cancel a revenge by blocking the victim. Raider in this server: the caller lands at once. Otherwise
   `Matchmaking.presenceRoute` must say `Teleport` and the server calls `TeleportAsync` with
   `TeleportOptions.ServerInstanceId` = the presence `jobId`.
 - `Net.RevengeJoinStatus` `{ state, revengeRaidId, targetUserId?, reason? }`: `Teleporting`,
   `Arrived` or `Failed`. Reasons: `SwitchedOff`, `Invalid`, `NoToken`, `Expired`,
-  `Unavailable` (blocked, either way; never says which), `PairLimit`, `Busy`, `RaiderOffline`,
+  `Unavailable` (the revenger blocked the target), `PairLimit`, `Busy`, `RaiderOffline`,
   `ServerFull`, `ServerGone`, `TeleportFailed`. On the last five the UI offers the async revenge
   raid (`StartRaid(targetUserId, revengeRaidId)`) instead.
 - `Net.Pushes.RevengeJoinStatus` (same payload): a `Failed` after `Teleporting`
@@ -589,10 +662,26 @@ Live revenge (P1.9): join the server of the raider who robbed you while they are
 
 ## Kill switches
 
-`Config.Flags` holds one boolean per feature. `false` turns the feature off everywhere. Services
-read `Config.Flags.<name>` directly and check it before acting on a request. Raid and transfer
-starts go through the pure `Escrow.canStartTransfer(Config.Flags, kind, isRevenge)`.
-EscrowService and RaidService must call it before starting any raid or transfer.
+`Config.Flags` holds one boolean per feature: the committed ceiling. `false` turns the feature off
+everywhere. Only `FlagService` (server) reads `Config.Flags`; every other service asks
+`FlagService.get(name)` (or `StudioFlags.get`) and checks it before acting on a request. Raid and
+transfer starts go through the pure `Escrow.canStartTransfer(FlagService.killSwitches(), kind,
+isRevenge)`. EscrowService and RaidService must call it before starting any raid or transfer.
+
+Live flags (F22): `effective[name] = Config.Flags[name] and live[name] ~= false`
+(`FlagRules.resolve`). The live source is Experience Configs (ConfigService), boolean keys
+`Config.LiveFlags.keyPrefix .. name` (`flag_raids`, ...). A live value can only switch a flag off
+(only an exact boolean `false` counts); it never raises a flag above `Config.Flags`, so
+`purchases`, `notifications`, `asyncRaids` and (until the week-two publish) `events` stay off whatever the dashboard says. Unknown names
+and non-boolean values are ignored with a warning. Before the first good read the committed values
+apply; after a failed read the last good values stay. No remote reads or changes a flag. A change
+reaches running servers within about `pollSeconds` (30 s) or sooner via `UpdateAvailable`.
+Studio never calls ConfigService unless `ServerStorage.StudioUseLiveConfig` is true. Studio-only
+flip: ServerStorage attribute `StudioFlagOff_<name> = true` forces that flag off on the running
+server (ignored in a live server).
+
+`Config.LiveFlags` keys: `pollSeconds` 30, `firstLoadWaitSeconds` 5, `retryBaseSeconds` 5,
+`retryMaxSeconds` 60, `keyPrefix` "flag_".
 
 | Flag | Gates | Default |
 | --- | --- | --- |
@@ -601,6 +690,7 @@ EscrowService and RaidService must call it before starting any raid or transfer.
 | `purchases` | Robux products and passes (PurchaseService: offers, perks, receipts), and Robux-linked Glow multipliers (`Economy.glowBoostFactor`'s `purchasesEnabled`, D-032) | `false` |
 | `trading` | Trading (post-launch) | `false` |
 | `notifications` | Experience notifications (NotificationService) | `false` |
+| `events` | Night events (F23, EventService): the clock, Lighting, wisps, raid shards and the event shop. Read only through `StudioFlags.eventsOn()` (`FlagService.get("events")`, or in Studio `ServerStorage.StudioEvents == true`; a `StudioFlagOff_events` wins). Turning it on is one Config line in the owner's week-two publish, with the event dates | `false` |
 
 Unknown transfer kinds are always refused. Switches block STARTING new raids and transfers only.
 Escrow recovery and transfers already in flight are never gated: records in `Pending` or
@@ -611,6 +701,118 @@ Defaults turn on only the features that exist. Adding a flag is a contract chang
 
 Rollout (D-049): `asyncRaids` is flipped only after every server running pre-P1.1 code is shut
 down, since such a server would recover an Async record under the Live rules and could void it.
+
+## Night events (F23, EventService)
+
+Data-driven: an event is a row of `Config.Events.list`; a later event is a new row only. Pure rules
+in `src/Shared/Events.luau` (`now` and rolls are arguments), server in `Services/EventService`.
+Off unless `Config.Flags.events` (live, off-only through FlagService) is on **and** a row's window
+is open. Switching the flag off mid-event ends it on the next tick (wisps removed, Lighting
+restored, `EventChanged{active=false}`); shards and bought critters are kept.
+
+### `Config.Events`
+
+`tickSeconds` (1), `pickupCheckSeconds` (0.2), `maxWindowSeconds` (7 days; a longer window is bad
+data and counts as off), `dailyShardCap` (600 per UTC day) and `list`. A row:
+`id` (permanent save key `^[a-z0-9_]+$`, at most 32 characters, never reused), `name`,
+`startsAt` / `endsAt` (unix seconds UTC; 0 and 0 = not scheduled = off), `lighting`, `music`,
+`wisps`, `raidShards`, `shop`.
+
+- `lighting`: allowlisted keys only (`Events.LIGHTING_KEYS`: ClockTime, Brightness,
+  ExposureCompensation, Ambient, OutdoorAmbient, ColorShift_Top, ColorShift_Bottom, FogColor,
+  FogStart, FogEnd), plus `atmosphere` (`Events.ATMOSPHERE_KEYS`: Density, Offset, Color, Decay,
+  Glare, Haze) and `sky` (`Events.SKY_KEYS`: MoonAngularSize, StarCount). Colours are `"#RRGGBB"`.
+  The server snapshots the current values at start and restores them exactly at the end; no tween.
+  `atmosphere` goes on an existing `Atmosphere` or a created `EventAtmosphere` (destroyed at the
+  end); `sky` only on an existing `Sky` (otherwise one warning).
+- `music = { id, volume }`: id 0 = none (Haunted Moon ships 1840868658); a non-zero id must be an approved row in
+  `assets/LEDGER.md` (`Config.spec`). The client plays it, so it obeys the music setting.
+- `wisps = { spawnTag, spawnEverySeconds, maxAlive, lifetimeSeconds, pickupRange, odds }`; `odds`
+  rows `{ kind, weight, shards }`, weights sum to 1. Wisps spawn on parts tagged `spawnTag`;
+  DenWorldService builds six invisible markers (`Plots.wispSpots()`, ring radius 15 on the plaza,
+  `Plots.Layout.wisp*`) under `workspace.World.WispSpawns` and tags them with each row's tag.
+- `raidShards = { escape, revengeEscape }`: shards for a successful escape (live or credited
+  async; a `pending` async escape earns none), granted once per raidId. That guarantee comes from the callers: `DataService.countSuccessfulRaid`'s memory is per server, but each live carry escape has a fresh GUID raidId and an async run reports its escape once.
+- `shop` rows: `{ id, kind = "egg" | "critter", price, speciesId?, limitPerEvent?, mutationOdds? }`.
+  Egg: a normal egg (`Economy.rollTierUpTo(Config.Economy.eggMaxTier)`, never an event-only species)
+  plus a mutation roll over `mutationOdds`. Critter: a fixed purchase of an `eventOnly` species.
+  `limitPerEvent` counts purchases (`eventBuys`), never ownership.
+
+`Events.validateConfig(Config.Events)` returns the problems (ids, windows, allowlists, colours,
+odds summing to 1, whole-number prices, mutation names, eventOnly species); `Config.spec` asserts it
+is empty and `EventService.start` refuses to run on a bad config.
+
+`Data/Critters` `midnight_mew` (Secret, eventOnly) earns 4,000 Glow/s, and `CritterCatalog.TIER_GLOW_RANGE.Secret` is `{ 3001, inf }` (just above Mythic's 3,000) so the catalog validator accepts it.
+
+### Saved fields and DataService
+
+`moonShards`, `eventBuys`, `eventShardsToday` (Phase 2 profile fields table): optional, no
+migration; a corrupt stored value reads as the default; `Profile.new` sets none. Only DataService
+writes them, through two non-yielding APIs that wrap the pure functions on the profile loaded in
+this server and never force a save:
+`DataService.grantEventShards(userId, amount, now, cap) -> number` (the amount granted: whole
+numbers >= 1 only, never past `cap` per UTC day of `now`) and
+`DataService.buyEventItem(userId, event, itemId, now, rolls) -> (Critter?, reason?)` (one
+synchronous check-and-write: debit, `eventBuys += 1`, new critter in Inventory; a refusal writes
+nothing; reasons `NoEvent`, `UnknownItem`, `Limit`, `NotEnoughShards`, `UidTaken`, `BadRolls`,
+`NoSpecies`, `NotLoaded`). Shards are earn-only: PurchaseService never touches them.
+
+### Remotes (Net)
+
+| Remote | Kind | Args | Limit / 10 s | Answer |
+| --- | --- | --- | --- | --- |
+| `GetEventState` | Request | `()` | 5 | `EventState?`; nil = profile not loaded or rate limited |
+| `BuyEventItem` | Request | `(itemId)` | 5 | `EventBuyResult` |
+| `EventChanged` | Push | `(EventState)` | n/a | to everyone when an event starts or ends; to one player on join, a wisp or raid grant (`gained`, `capped`) or a buy |
+
+`itemId` must be a string of at most 32 characters matching `^[%w_]+$` and in the active event's
+shop; anything else, or a rate limit, answers `UnknownItem` with no work done. Other reasons:
+`SwitchedOff` (flag off), `NoEvent`, `NotEnoughShards`, `Limit`, `NotLoaded`. The client sends only
+the id, never a price, amount, roll or position. There is no wisp or pickup remote: pickup is
+server-side (nearest eligible player within `pickupRange`, alive, profile loaded, no recent
+`RaidService.recentJump`, under the daily cap; the wisp is destroyed before shards are granted).
+Shapes (mirrors of `Net.luau`):
+
+- `EventShopRow`: `{ id: string, kind: "egg" | "critter", price: number (Moon Shards), speciesId: string?
+  (critter rows), limit: number? (nil = no limit), bought: number (this player, this event),
+  tierOdds: { { tier, chance } }? and mutationOdds: { { mutation, chance } }? (egg rows only, exactly what
+  the server rolls, each summing to 1) }`.
+- `EventState` (GetEventState answer and the EventChanged push): `{ active: boolean, shards: number
+  (always set; leftovers carry over), eventId: string?, name: string?, endsAt: number? (unix seconds UTC),
+  shardsToday: number?, dailyCap: number?, wispOdds: { { kind, chance, shards } }?, shop: { EventShopRow }?
+  (all of these only while active), gained: number?, capped: boolean? (only on the push that follows a
+  grant; capped = the daily cap stopped part of it) }`.
+- `EventBuyResult`: `{ ok: boolean, reason: string? (when not ok, one of the reasons above), critter:
+  Critter? (the new critter; it may already be placed), shards: number (the balance after) }`.
+
+An event never starts while an earlier Lighting restore is still pending: `startEvent` retries the
+restore first and waits for the next tick if it fails, so the original Lighting is never overwritten.
+
+### Raid hook and RaidService
+
+`RaidEvents.succeeded(userId, raidId, isRevenge?)` gained its third argument (live passes the
+escape's own revenge flag, async passes `run.isRevenge`). Inside its counted-once branch (a number
+from `DataService.countSuccessfulRaid`) it calls `EventService.onEscape(userId, raidId,
+isRevenge)` (found by name, under pcall, like NotificationService) after escrow credited the loot.
+`RaidService.recentJump(player) -> boolean` is a new export over the existing MoveWatch: it samples the player's position first (like the grab path), then reads the jump block. EventService treats a pcall failure as a refusal.
+
+### Analytics
+
+Currency `MoonShards`, three economy flows: `WispShards` (Source, Gameplay, sku `Wisp`),
+`RaidShards` (Source, Gameplay, sku `RaidEscape`), `EventShop` (Sink, Shop, sku `EventShop`). Custom
+events (listed in `design/ANALYTICS.md`): `event_started_seen { hoursSinceStart }` (once per player
+per session while active), `event_wisp_collected { shards, capped }`,
+`event_item_bought { kind, price, mutation }`. The item id is never in a flow.
+
+### Studio-only overrides
+
+Read only behind `RunService:IsStudio()`, set through MCP during play, never saved into the place
+(ServerStorage attributes): `StudioEvents = true` (counts the `events` flag as on;
+`StudioFlagOff_events` still wins), `StudioEventOpen = "<eventId>"` (opens that row from the moment
+it is set for `StudioEventSeconds`, default 3600, via `Events.withWindow`; clearing it closes the
+window on the next tick), `StudioEventNow = <unix s>` (replaces `now` for every event decision).
+`ServerStorage.EventTestHook` (BindableFunction, Studio only): `("grant", userId, n)` through
+`grantEventShards` (so the cap applies), `("state", userId)` returns the state as JSON.
 
 ## Schema changes
 
@@ -651,6 +853,11 @@ Tuning lives in `Config.LiveRaid`:
 | `tagRange` | 6 | Studs: how close the owner must be to tag a raider |
 | `grabHoldSeconds` | 1 | How long a raider holds the grab to pick a critter up |
 | `grabRange` | 10 | Studs from the raider's root part to the pad centre: how close a raider must be to start a grab and to keep holding it (D-018) |
+| `approachMaxSpeed` | 32 | Studs/s of X/Z movement the grab approach check allows (MoveWatch refill rate) |
+| `approachLagSeconds` | 1 | Seconds of that speed a lag freeze may bank |
+| `approachSlackStuds` | 6 | Extra studs of allowance on top of the lag bank |
+| `spawnGraceSeconds` | 2 | After a new character appears (respawn) the watch is anchored at the server's spawn placement and grabs are refused this long (client moves in it are charged) |
+| `approachBlockSeconds` | 3 | After a jump (movement over the budget) grabs are refused with `TooFast` this long |
 | `postLossSafetySeconds` | 60 | After a live loss, nobody can grab from that den this long (D-031) |
 | `maxStealsPerPairPerDay` | 2 | Live steals between the same two players per UTC day (D-031) |
 | `protectionLossShare` | 0.5 | Share of the den's Glow/s that, while today's live losses reach it, protects the den from live steals (Live loss rules, rule 3) |
@@ -678,12 +885,20 @@ The last three are Kian's launch values, tuned in Phase 3 from live data (P3.9).
 Raids on an offline den, rebuilt from its snapshot in a pocket den far off-map in the raider's
 own server (RaidService + `Raid/AsyncRaid.luau`; rules in `RaidRules`, "Async raids").
 
-- `Net.Requests.StartRaid` `(targetUserId, revengeRaidId?) -> RaidStart?` (nil = refused),
+- `Net.Requests.StartRaid` `(targetUserId, revengeRaidId?) -> RaidStart | RaidRefusal?`. A refused
+  well-formed call answers `Net.RaidRefusal` `{ reason }`, where `reason` is `RaidRules.publicRefusal`:
+  `Shielded` (also new-player protection and the loss cap), `OutOfBand`, `Locked`, `PairLimit`,
+  `SwitchedOff`, `RevengeExpired`, `Busy` (a revenge token whose earlier escape is still settling), else `Unavailable` (a block, no snapshot, owner online, presence
+  unknown: never named). nil = malformed call or rate limited,
   `Net.Limits.StartRaid` per 10 s and one call at a time. The server re-checks everything the
   target list did, from the snapshot: `Escrow.canStartTransfer(Config.Flags, "Async", isRevenge)`,
-  blocks both ways, the owner not online (a player here, or presence younger than
-  `RaidRules.Pocket.presenceFreshSeconds`: raided live instead), `RaidRules.canRaid`, at least one
-  Pad critter. A revenge id must be a token in the raider's own profile against that target.
+  the den's power inside the raider's `Matchmaking.bandsToRead` (`Matchmaking.inBand`,
+  `OutOfBand`; a revenge is exempt), `RaidRules.canRaid`, then the defender's raid lock read-only
+  (`MatchmakingService.peekLock`: `Locked`, or `Shielded` from the lock's kept shield), then at least
+  one Pad critter (`NothingOnPad`), and only then the private facts, so a public reason never implies them (a lock
+  refusal that only shows at the atomic acquire answers `Unavailable`): blocks both ways (a revenge ignores the
+  target's list) and the owner not online (a player here, or presence younger than
+  `RaidRules.Pocket.presenceFreshSeconds`: raided live instead). A revenge id must be a token in the raider's own profile against that target. It is also refused as `Busy` (`RaidRules.Reason.RevengeBusy`; the token is still live, so never `RevengeExpired`) while an earlier revenge escape on the same token is unsettled: this server's revenge raid running or its escape settling (marked from the moment the revenge raid starts), or an `Open_<raiderUserId>` escrow entry whose record names the token (or a record-less entry younger than 15 minutes), on any server (`Escrow.revengeTokenOpen`). The token itself is spent only by the credit (D-054); `shieldBypassUsed` is never written.
   Then it takes the defender's raid lock, released on every end.
 - `RaidStart`: `raidId`, `targetUserId`, `endsAt` (server time, `workspace:GetServerTimeNow()`,
   start + `Config.Raid.durationSeconds`), `gatePosition` (Vector3), `critters`
@@ -708,7 +923,10 @@ own server (RaidService + `Raid/AsyncRaid.luau`; rules in `RaidRules`, "Async ra
     the carried critter and the estimate. Show "on its way"; DenChanged shows the truth.
   - `escaped = false` and no `pending`: nothing moved (Refused). `speciesId` is what was carried,
     `glow` is 0.
-- `Net.Requests.GetRaidLog` `() -> { RaidLogEntry }`: the player's own log, newest first.
+- `Net.Requests.GetRaidLog` `(markSeen: boolean?) -> { RaidLogEntry }?`: the player's own log,
+  newest first. `nil` = not ready (profile not loaded yet, or rate limited): the client retries
+  with backoff and never treats it as an empty log. Marks the log seen only when `markSeen == true`
+  (the player is looking at it); a background or login fetch sends nothing and marks nothing.
 - Raid code never writes a profile. An escape goes to `RaidService.onAsyncEscape`, which calls
   `EscrowService.transferAsync` (Async kind). The escrow debit writes the defender's shield,
   revenge token, pair count and Incoming log entry (`RaidRules.recordIncoming`). The escrow
@@ -718,6 +936,9 @@ own server (RaidService + `Raid/AsyncRaid.luau`; rules in `RaidRules`, "Async ra
   `transferAsync`'s 7th argument.
 - StartRaid fails closed when the owner's presence cannot be read (`PresenceUnknown`), and also
   honours, until the den's next snapshot, the shield of an escape this server just completed.
+  Across servers the shield is the one in the `RaidLocks` value (Matchmaking), refused
+  `Shielded` at the lock unless revenge; `Escrow.debitDefender` takes nothing from a shielded den
+  even if a record lands anyway (Escrow invariant 5).
 
 ## Gear
 
@@ -739,8 +960,11 @@ economy's (below).
   `"Interrupted"` (a lockpick), `"Ended"` (a decoy popped early); `gearId`, `userId`, `at`, and
   per item `endsAt`, `position`, `from`, `direction`, `radius`, `plot`, `reason`. To every player
   for the shared world, to the raider only for a pocket.
-- `Net.Requests.UpgradeGear` `(gearId) -> boolean`, served by IncomeService (P2.8c), Glow only,
+- `Net.Requests.UpgradeGear` `(gearId) -> (boolean, string?)`, served by IncomeService (P2.8c), Glow only,
   never Robux. `Net.Limits.UpgradeGear` 5 per 10 s; the den accrues through the helper first.
+  On false the second value is a server-built reason (`Economy.gearRefusal`): `"Need N more Glow"`,
+  `"Max level"` or `"Not available right now"` (unknown id, kill switch off, corrupt price); none for a
+  rate limit, unloaded profile or bad argument. Analytics and the push after success are `pcall`'d.
   `Economy.buyGear(profile, gearId, now, shop)` buys level 1 or upgrades one level: it checks a
   finite `now`, a known id, the gear kill switches (`GearRules.switchedOn(Config.Gear, id)`, so
   `Config.Gear.enabled` false or the lockpick's own switch refuses), not at max level, a price that
@@ -750,7 +974,8 @@ economy's (below).
   GearRules' and Profile's functions in, because Economy cannot require them (they require
   RaidRules, which requires Economy). On success the server fires `DenChanged`; the client asks
   `GetGear` for the new level. A purchase mid-raid changes that raid's async charges only from the
-  next raid (charges fill at raid start).
+  next raid: charges fill once, at raid start (`AsyncRaid.enterPocket` calls `Gear.fillCharges`), and a
+  level-0 item has 0 (`GearRules.asyncCharges(id, 0)` = 0).
 - Cooldowns and async charges are server memory, per player, cleared on leaving. Gear works only
   while `raids` is on (RaidService's `Escrow.canStartTransfer(Config.Flags, "Live", false)`).
 - Gear kill switches (D-068), inside `Config.Gear`, not `Config.Flags`, checked by
@@ -761,7 +986,7 @@ economy's (below).
   | Switch | Turns off | Default |
   | --- | --- | --- |
   | `Config.Gear.enabled` | Every gear item | `true` |
-  | `Config.Gear.items.lockpick.enabled` | The lockpick only (it narrows D-013; Kian decides at the gate) | `true` |
+  | `Config.Gear.items.lockpick.enabled` | The lockpick only (it narrows D-013; Kian decides at the gate) | `false` (off at launch, DECISIONS 2026-11-30; a Studio playtest can switch it on: `GearTestHook` `switch lockpick on`) |
 
 | Item | Live (shared world) | Async (pocket) |
 | --- | --- | --- |
@@ -780,16 +1005,22 @@ shorter than its own cooldown, so a player has at most one smoke and one decoy o
 | Item | Price | Cooldown (s) | Effect at level 1 | Per level |
 | --- | --- | --- | --- | --- |
 | `grapple` | 2,500 | 20 | range 24, maxRise 6 | cooldown -2, range +3 |
-| `smoke` | 1,500 | 35 | 5 s, radius 8, tagRangeShare 0.5 | cooldown -2, +0.5 s, radius +0.5 |
-| `decoy` | 2,000 | 30 | 5 s at 12 studs/s | cooldown -2, +1 s |
+| `smoke` | 2,100 | 35 | 5 s, radius 8, tagRangeShare 0.5 | cooldown -2, +0.5 s, radius +0.5 |
+| `decoy` | 2,400 | 30 | 5 s at 12 studs/s | cooldown -2, +1 s |
 | `speedCoil` | 3,000 | 40 | 4 s, +15% | cooldown -2, +0.5 s, +4% |
 | `lockpick` | 5,000 | 90 | pick 8 s, range 6, moveTolerance 2 | cooldown -5, pick -1 s |
 
-Async charges: 1 per raid, 2 from level 5 (`asyncCharges` 1 + 0.25 per level, floored). Prices
+Async charges: 0 at level 0 (not owned), 1 per raid from level 1, 2 from level 5 (`asyncCharges` 1 + 0.25 per level, floored). Prices
 and sizes are launch guesses: economy tunes prices, raid tunes effects.
 
 Studio only: `ServerStorage.GearTestHook` (`level <0-5>|off`, `use <gearId> [x y z]`, `reset`,
-`status`) overrides levels in server memory for playtests; it never writes a profile.
+`status`, `switch <grapple|smoke|decoy|speedCoil|lockpick|all> on|off|default`, alias `lockpick on|off|default`)
+overrides levels and the gear switches in server memory for playtests (`all` = `Config.Gear.enabled`;
+`src/Server/Raid/GearSwitches.luau`, read by both `UseGear` and `UpgradeGear`); it never writes a profile,
+Config or `Config.Flags`. UpgradeGear honours a switch override only when `DataService.persistence()` is
+`"Memory"`, so a Studio override can never write gear to the test store. `GearSwitches.active()` needs
+`RunService:IsStudio()`, and `GearSwitches.set(` is called only from `Gear.luau`'s test hook (source-guarded by
+`GearSwitchesSource.spec`). The grapple's line-of-sight and ground probe skip parts with `CanCollide` false.
 
 ## Replays
 
@@ -903,6 +1134,30 @@ Pure rules in `RaidRules` (the server always decides):
   `now < liveGrabReadyAt(lastLiveLossAt)`, which also refuses a NaN). `lastLiveLossAt` is an
   optional `LiveGrab` input on `now`'s clock; nil means no loss this server session.
 
+Approach check (F06 fix round 1): `src/Shared/MoveWatch.luau` (pure) keeps a movement budget per
+player, sampled by RaidService from the root part at 10 Hz and again when a grab is requested. It
+refills at `approachMaxSpeed`, holds `approachMaxSpeed x approachLagSeconds + approachSlackStuds`
+studs, and each sample pays the X/Z distance moved; a sample that overdraws it is a jump and sets
+`blockedUntil = now + approachBlockSeconds`. A respawn (new root part) starts a fresh watch and
+Lockdown's push-out calls `MoveWatch.shift`, so neither counts.
+
+Server moves: `MoveWatch.shift(dx, dz)` moves the last sample by what the server moved (Lockdown
+push-out); `MoveWatch.rebase(x, z, now)` follows a server placement with no charge;
+`MoveWatch.block(untilAt)` refuses grabs until a time. `RaidService.serverMove(player, move)` (given
+to Gear and AsyncRaid as `api.serverMove`) first samples the client's own leg (a teleport before a
+grapple is charged), runs `move`, then shifts by the server's delta. Call sites: the grapple's
+PivotTo, and AsyncRaid's pocket entry, trap send-back, send-home and test gate. Plot assignment
+(DenWorldService) uses `RaidService.serverMoved`, a rebase after the fact. Revenge arrival
+(MatchmakingService) goes through `serverMove` (`MatchmakingService.setServerMove`, set by
+RaidService). A new character is placed by DenWorldService, which calls
+`RaidService.characterPlaced` right after: a fresh watch anchored at the den spawn and blocked for
+`spawnGraceSeconds`. The client's position is never rebased for free: every later sample is
+charged, so a teleport inside the grace still blocks grabs for `approachBlockSeconds` after it.
+
+`canGrabLive` takes the optional
+`recentJump` and, after `OutOfRange`, refuses with the new reason `TooFast`. The client has no
+text for it yet (it falls back to its generic refusal).
+
 RaidService measures the grab-time base, `Economy.denRate(ownerProfile)`, when it accepts the
 grab request (before the hold starts and before `BeingRaidedLive` reaches the owner), and passes
 it as `transferLive`'s last argument on every attempt. It shows the state with the display-only
@@ -952,6 +1207,7 @@ server-written and display-only:
 | Player | `CarryingUid` | string | uid of the critter being carried (`"tutorial"` for the tutorial den's); `""` (or absent) when not carrying |
 | Player | `CarryingSpecies` | string | Species id of that critter; `""` (or absent) when not carrying |
 | Player | `TutorialDenPosition` | Vector3 | Top of the player's tutorial den pad while it is open (guidance); absent otherwise (P2.6r) |
+| Player | `EggPrice` | number | What Buy Egg costs this player now (0 = free rescue egg); follows onboarding step and rescue state |
 | Player | `RaidLogSeenAt` | number | Unix seconds the player last opened their raid log, as of this session's profile load; 0 = never |
 | Den Model `Den<plot>` | `Plot` | number | The den's plot index |
 | Den Model | `OwnerUserId` | number | Owner's userId; 0 when unowned |
@@ -980,7 +1236,7 @@ additive table:
 
 | Key | Type | Value | Meaning |
 | --- | --- | --- | --- |
-| `Config.Onboarding.buyEggPrice` | whole number of Glow, at least 0 | `50` | What a paid egg costs while the player's next onboarding step is `buyEgg` |
+| `Config.Onboarding.buyEggPrice` | whole number of Glow, at least 0 | `10` | What a paid egg costs while the player's next onboarding step is `buyEgg` |
 
 `Economy.paidEggPrice(denLevel, onboarding: Net.OnboardingStatus?)` is the price of a paid egg for
 this player now: `buyEggPrice` when `onboarding.complete == false` and `onboarding.nextStepId ==
@@ -993,8 +1249,8 @@ price). The server passes `Profile.onboardingStatus(profile)` (Economy cannot re
 reports `buyEgg` right after a paid egg hatches, before analytics or the den push, so the
 discount is one egg per player, ever. Same odds as any paid egg (`eggMaxTier`); the rescue egg and
 its check (`Economy.isRescueEgg`, against the normal price) are unchanged. Clients showing an egg
-price use `Economy.paidEggPrice(denState.denLevel, <their last OnboardingStatus>)`; the station's
-`ProximityPrompt.ObjectText` already does the same on the server. Numbers:
+price read `DenState.eggPrice` / the `EggPrice` attribute (see the DenState contract above) and
+never compute it; the station's `ProximityPrompt.ObjectText` is set on the server. Numbers:
 `lune run tools/sim/onboarding.luau`.
 
 Glow is earn-only at launch (D-028, amended by D-030): no product ever grants Glow directly.
@@ -1057,6 +1313,7 @@ for Robux, and nothing sells back a stolen critter. Everything is off while
 | --- | --- |
 | `vipBoostsOffline` | `false` (D-061 (2)): VIP's Glow bonus counts online only; the offline gap accrues at 1. `true` pays the gap at the VIP factor on join (never Lantern Night) |
 | `autoCollectSeconds` | 30: how often the auto-collect pass banks stored Glow while online |
+| `passCheckBackoffSeconds` | `{ 2, 5, 15, 45, 120, 300 }`: retry delays after a failed pass-ownership check |
 | `currentEventId` | the event the event pass is sold for; `""` = none, so not offered |
 | `passes.<key>` | `{ id, price, robuxLinked, offerRestricted }`: `vip`, `vaultSlot`, `autoCollect`, `raidScout`, `denTheme`, `gearSkin`, `escapeEmote` |
 | `products.<key>` | the same plus `kind` (`Economy.PRODUCT_KINDS`: `shield`, `lanternNight`, `eventPass`, `accessory`) and, for accessories, `accessoryId` (a permanent save key in `PlayerProfile.accessories`) |
@@ -1071,7 +1328,10 @@ for Robux, and nothing sells back a stolen critter. Everything is off while
   `vipBoostsOffline`. `Purchases.spec` pins the audit: every Glow-raising item is `robuxLinked`,
   Lantern Night and VIP (D-065) are not offered to restricted players, no product kind is random
   or grants Glow.
-- Pass ownership: `UserOwnsGamePassAsync` at join, and after `PromptGamePassPurchaseFinished`
+- Pass ownership: `UserOwnsGamePassAsync` at join (an ERROR counts as not owned for now and is
+  retried after each `Config.Purchases.passCheckBackoffSeconds` delay, `Economy.passCheckDelay(retry)`,
+  until the player leaves; once the list is used up it keeps retrying at the last interval (300 s),
+  one thread per pass, no cap; a later success grants the perks; a clean "not owned" is final), and after `PromptGamePassPurchaseFinished`
   only once `UserOwnsGamePassAsync` confirms it (a few retries; still false = not owned).
 
 Pure rules (Economy): `purchaseOffered(item, policy)`, `perkActive(item, owns, policy)`
@@ -1105,6 +1365,8 @@ answers. IncomeService does the final accrue in `DataService.onProfileReleasing`
 3. `Profile.recordReceipt`: false here is bad input (step 1 caught redeliveries):
    `NotProcessedYet`, nothing granted.
 4. The grant, in the same step as the record, no yield between.
+   If the grant returns false or errors, `steps.undo` removes the receipt and the answer is
+   `NotProcessedYet`. A refusal at step 2 is `warn`ed and logged as `purchase_refused`.
 5. `DataService.saveNow` confirming `receipts[PurchaseId]` in the saved data, then
    `PurchaseGranted`; a failed save is `NotProcessedYet`.
 
@@ -1123,8 +1385,12 @@ granted exactly once.
 `Net.Limits.GetShopOffers` 3 per 10 s. `ShopOffers = { policyKnown: boolean, offers: { ShopOffer } }`,
 `ShopOffer = { key, kind, id, price }`: `key` the `Config.Purchases` key, `kind` `"pass"` or the
 product's kind, `id` the Creator Dashboard id to prompt, `price` in Robux. The list is
-`Economy.shopOffers(Config.Purchases, policy, ownsPass)`: every item `purchaseOffered` allows,
-minus passes the player owns and the event pass while `currentEventId` is `""`; passes first, then
+`Economy.shopOffers(Config.Purchases, policy, ownsPass, { shieldUntil, eventPasses }, now)`: every
+item `purchaseOffered` allows, minus passes the player owns, the event pass while `currentEventId`
+is `""` or when the player already holds that event's pass, and the shield when buying it would not
+add its full `Config.Shield.purchasedSeconds` under `maxStackSeconds` (`Economy.shieldAddsFullTime`);
+the last two arguments are optional (omitted: no such filter). The receipt check (`canGrant`) is
+unchanged and still refuses a shield only at the cap. Passes first, then
 products, each sorted by key. It waits up to 10 s for the player's PolicyService answer, then
 answers either way: a restricted player, or one whose policy is still unknown (`policyKnown`
 false), never sees a Robux-linked item unless its `offerRestricted` is true (D-061, D-065; at
@@ -1170,3 +1436,37 @@ show it as flavor text but must not branch on it.
 `CritterCatalog.FORBIDDEN_PERSONALITY_WORDS` (sad, crying, injured, frightened and similar).
 The same words are refused in `idle`, which feeds the den idle animation. `validate(list?)` takes
 an optional species list so tests can check that it rejects bad data.
+
+## Generated critter meshes (F20)
+
+`Data/CritterModels` entries may carry `mesh` + `texture` (a generated MeshPart, no rig) and an
+optional `yaw: number?` (degrees; turns a mesh whose front is not -Z, default 0). `CritterView`
+scales a mesh so its largest dimension equals the tier's placeholder size times
+`Config.CritterMesh.fitFactor` (additive key, now 2.05), stands it with its bottom on the pad
+(pivot bottom centre) and applies tier glow and the four mutations as for placeholders. A MeshPart
+with a TextureID ignores `Color`, so Golden clears the TextureID and recolours, Haunted uses
+Transparency, Moonlit a ForceField shell and Shiny particles. A load failure keeps the placeholder.
+
+- `fitFactor = 2.05` (was 1, then 1.6): round 2 raised it because the den critter read small at ~13
+  studs. The widest mesh is an Uncommon at 2.4 studs across at factor 1 (wick_cat; X extents measured
+  from `CritterTemplates` / 1.6), so at 2.05 it is 4.92 studs and leaves 1.08 studs to the next pad
+  (pads are 6 apart across a row, 7 between rows; 2.08 is the limit for 1 stud). Cap 2.2. Rare and
+  above have no meshes yet and a larger `placeholderSize`: re-measure when they get meshes.
+  Carried critters and the tutorial den use the same builder and size.
+- Fill light (additive keys): every mesh critter gets one `PointLight` "FillLight" on an Attachment
+  `fillLightHeight` (1.5) studs above its top, colour `fillLightColor` ("#BFE3FF", the style-bible
+  cool moonlight), `fillLightBrightness` 1.5, `fillLightRange` 14. The tier PointLight sits inside
+  the mesh and barely lit it. Cost: one dynamic light per placed mesh critter, no map lights (the
+  F18 map budget of 12/16 is unchanged). Placeholders get no fill light.
+- Meshes are made with `CollisionFidelity = Box` and `RenderFidelity = Automatic` (no per-mesh
+  collision geometry; the parts never collide).
+- A texture that fails to load or is moderated is not detected: the mesh draws untextured (plain
+  grey/default colour). That is accepted; swap the ids in `Data/CritterModels` to fix a species.
+- `CritterView.prefetch` loads at most 4 models at once, retries a failed load twice (3 s, then 6 s)
+  before the one `warn`, and calls `onReady({speciesId})` once per half-second batch of arrivals.
+- Client hook: once a model has loaded, the server puts a script-free copy in
+  `ReplicatedStorage.CritterTemplates.<speciesId>` (a Model, anchored, PrimaryPart set, pivot at the
+  bottom centre, already scaled to the tier size and turned by `yaw`; no tier glow, light, particles,
+  label or mutation). A species with no entry or a failed load has no child: the client keeps the
+  old art for it. The folder appears when the first model loads (use `WaitForChild` with a timeout,
+  and `ChildAdded` for later arrivals). Clone it into a ViewportFrame; do not parent the original.

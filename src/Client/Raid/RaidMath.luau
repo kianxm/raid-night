@@ -45,6 +45,22 @@ function RaidMath.fallbackOffered(reason: string?): boolean
 	return NO_FALLBACK[reason or ""] ~= true
 end
 
+-- Why StartRaid was refused, as a Strings key. Unknown or nil reads the generic line.
+local REFUSE_KEYS: { [string]: string } = {
+	Shielded = "refuseShielded",
+	OutOfBand = "refuseOutOfBand",
+	Locked = "refuseLocked",
+	PairLimit = "refusePairLimit",
+	RevengeExpired = "refuseRevengeExpired",
+	SwitchedOff = "refuseSwitchedOff",
+	Busy = "refuseRevengeBusy", -- a revenge token whose earlier escape is still settling
+	-- "Unavailable" (a block, no snapshot, presence) stays on the generic line on purpose.
+}
+
+function RaidMath.refuseKey(reason: string?): string
+	return REFUSE_KEYS[reason or ""] or "portalRefused"
+end
+
 -- Outcome card title key for RaidEnd. `escaped` is true only once the loot has moved.
 function RaidMath.outcomeKey(reason: string?, escaped: boolean): string
 	if escaped then

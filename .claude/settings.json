@@ -1,18 +1,53 @@
 {
   "permissions": {
+    "defaultMode": "acceptEdits",
+    "additionalDirectories": [
+      "/Users/kianmalakooti/Documents/RobloxVault"
+    ],
+    "allow": [
+      "Bash(lune run *)",
+      "Bash(stylua *)",
+      "Bash(selene *)",
+      "Bash(luau-analyze *)",
+      "Bash(rojo sourcemap *)",
+      "Bash(rojo build *)",
+      "Bash(git status*)",
+      "Bash(git diff*)",
+      "Bash(git log*)",
+      "Bash(git show*)",
+      "Bash(git add *)",
+      "Bash(git commit *)",
+      "Bash(git mv *)",
+      "Bash(git rm *)",
+      "Bash(git restore *)",
+      "Bash(ls *)",
+      "Bash(mkdir *)",
+      "Bash(wc *)",
+      "Read(//Users/kianmalakooti/Documents/RobloxVault/**)",
+      "WebSearch",
+      "mcp__Roblox_Studio",
+      "Bash(tools/fetch-kit.sh *)",
+      "Bash(RESOLVE_ONLY=1 tools/fetch-kit.sh *)",
+      "WebFetch(domain:kenney.nl)",
+      "WebFetch(domain:quaternius.com)",
+      "WebFetch(domain:quaternius.itch.io)"
+    ],
     "deny": [
       "Read(./.env)",
       "Read(./secrets/**)",
+      "Edit(//Users/kianmalakooti/Documents/RobloxVault/**)",
       "Bash(rbxcloud *)",
       "Bash(curl *)",
       "Bash(git push *)",
-      "Bash(gh pr merge *)"
-    ],
-    "ask": [
-      "Bash(rm *)",
-      "mcp__Roblox_Studio__insert_asset",
+      "Bash(git reset --hard*)",
+      "Bash(git checkout *)",
+      "Bash(git switch *)",
+      "Bash(gh pr merge *)",
+      "Bash(rm -rf *)",
       "mcp__Roblox_Studio__upload_image"
     ]
   },
-  "enabledMcpjsonServers": ["Roblox_Studio"]
+  "enabledMcpjsonServers": [
+    "Roblox_Studio"
+  ]
 }

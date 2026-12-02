@@ -44,6 +44,8 @@
 	                          (Profile.countSuccessfulRaidOnce) and returns the new lifetime count,
 	                          or nil (not loaded here, bad raidId, or already counted). Never yields
 	                          or saves (C6c)
+	  grantEventShards, buyEventItem  night event shards and shop (F23); see the block before the
+	                          settings code. Never yield, never force a save
 	  saveNow(userId, confirm)  saves now and yields until a save whose written data passes
 	                          confirm(savedData) lands: (true) or (false, reason). Bounded: 3 tries
 	                          of up to 10 s, 2 s then 4 s backoff (about 36 s worst case). false is
@@ -110,6 +112,7 @@ local ProfileStore = require(script.Parent.Parent.Packages.ProfileStore) :: any
 local Analytics = require(ReplicatedStorage.Shared.Analytics)
 local AnalyticsService = require(script.Parent.AnalyticsService)
 local Profile = require(ReplicatedStorage.Shared.Profile)
+local Events = require(ReplicatedStorage.Shared.Events)
 local Types = require(ReplicatedStorage.Shared.Types)
 local Net = require(ReplicatedStorage.Shared.Net)
 local RateLimit = require(ReplicatedStorage.Shared.RateLimit)
@@ -141,6 +144,9 @@ local MESSAGE_SESSION_LOST = "Your save was opened in another server. Please rej
 local MEMORY_SWITCH = "StudioMemoryProfiles"
 -- Studio-only test sessions (P1.10d). Read on every use, and only behind RunService:IsStudio().
 local TEST_SESSION_SWITCH = "StudioTestSessions"
+-- F01 fix round 1: Studio-only switches so a playtest can force the two paths it cannot reach.
+local FAIL_NEXT_LOAD_SWITCH = "StudioFailNextLoad" -- next player load behaves as if it errored
+local SAVE_NOW_SWITCH = "StudioSaveNow" -- Save() every held session now, then clears itself
 local TEST_SEED_DEFAULT = 3 -- critters a DataTestHook "seed" adds when no count is given
 
 -- GetSettings and GetOnboarding wait this long for a joining player's profile, polling.
@@ -233,6 +239,45 @@ local function handleMessage(userId: number, message: any, processed: () -> ())
 	processed()
 end
 
+-- True once per set of the StudioFailNextLoad attribute, and clears it. Only in Studio; a live
+-- server never reads the attribute.
+local function consumeFailNextLoad(): boolean
+	if not RunService:IsStudio() or ServerStorage:GetAttribute(FAIL_NEXT_LOAD_SWITCH) ~= true then
+		return false
+	end
+	ServerStorage:SetAttribute(FAIL_NEXT_LOAD_SWITCH, nil)
+	return true
+end
+
+-- StudioSaveNow: one Save() on every held session (players and test sessions), so the lock
+-- check runs now instead of at the next autosave. Studio only.
+local function saveAllHeldNow()
+	local count = 0
+	local held: { Session } = {}
+	for _, entry in sessions do
+		table.insert(held, entry.session)
+	end
+	for _, session in testSessions do
+		table.insert(held, session)
+	end
+	for _, session in held do
+		if session:IsActive() then
+			count += 1
+			session:Save()
+		end
+	end
+	print(`[DataService] STUDIO TEST HOOK: {SAVE_NOW_SWITCH} saving {count} held session(s)`)
+end
+
+local function installSaveNowHook()
+	ServerStorage:GetAttributeChangedSignal(SAVE_NOW_SWITCH):Connect(function()
+		if ServerStorage:GetAttribute(SAVE_NOW_SWITCH) == true then
+			ServerStorage:SetAttribute(SAVE_NOW_SWITCH, nil)
+			saveAllHeldNow()
+		end
+	end)
+end
+
 local function onPlayerAdded(player: Player)
 	-- PlayerAdded and the startup loop in start() can both deliver one player: load it once.
 	if handled[player] then
@@ -241,12 +286,19 @@ local function onPlayerAdded(player: Player)
 	handled[player] = true
 	local userId = player.UserId
 	local loadBegan = os.clock()
-	local ok, session = pcall(store.StartSessionAsync, store, keyFor(userId), {
-		-- Stop retrying when the player leaves or the deadline passes: bounded, never a tight loop.
-		Cancel = function(): boolean
-			return isGone(player) or os.clock() - loadBegan > LOAD_TIMEOUT_SECONDS
-		end,
-	})
+	local ok, session
+	if consumeFailNextLoad() then
+		-- Studio only: take the real failure branch below without touching the DataStore.
+		warn(`[DataService] STUDIO TEST HOOK: {FAIL_NEXT_LOAD_SWITCH} injected a load failure for {userId}`)
+		ok, session = false, "injected by StudioFailNextLoad"
+	else
+		ok, session = pcall(store.StartSessionAsync, store, keyFor(userId), {
+			-- Stop retrying when the player leaves or the deadline passes: bounded, never a tight loop.
+			Cancel = function(): boolean
+				return isGone(player) or os.clock() - loadBegan > LOAD_TIMEOUT_SECONDS
+			end,
+		})
+	end
 	if not ok or session == nil then
 		if not ok then
 			warn(`[DataService] StartSessionAsync errored for {userId}: {session}`)
@@ -356,6 +408,9 @@ function DataService.start()
 	if RunService:IsStudio() then
 		installTestHook() -- every command also needs the StudioTestSessions switch (P1.10d)
 	end
+	if RunService:IsStudio() then
+		installSaveNowHook() -- F01 test hook: StudioSaveNow
+	end
 end
 
 -- Returns the live profile for an online player in THIS server, or nil (not loaded yet, failed,
@@ -444,6 +499,38 @@ function DataService.countSuccessfulRaid(userId: number, raidId: string): number
 end
 
 --[[
+	Night events (F23), EventService only. The only writers of moonShards, eventBuys and
+	eventShardsToday: they run the pure Events functions on the profile loaded in this server.
+	Neither yields, and neither forces a save: shards and a bought critter live in the same
+	profile, so a crash loses both together and never one without the other.
+	  grantEventShards(userId, amount, now, cap) -> number   shards granted (0: not loaded, a bad
+	                          amount, or the daily cap is full)
+	  buyEventItem(userId, event, itemId, now, rolls) -> (Critter?, reason?)   one synchronous
+	                          block (Events.buy); (nil, "NotLoaded") when the profile is not here
+]]
+function DataService.grantEventShards(userId: number, amount: number, now: number, cap: number): number
+	local profile = DataService.getProfile(userId)
+	if profile == nil then
+		return 0
+	end
+	return Events.grantShards(profile, amount, now, cap)
+end
+
+function DataService.buyEventItem(
+	userId: number,
+	event: Events.Event?,
+	itemId: any,
+	now: number,
+	rolls: Events.BuyRolls
+): (Types.Critter?, string?)
+	local profile = DataService.getProfile(userId)
+	if profile == nil then
+		return nil, "NotLoaded"
+	end
+	return Events.buy(profile, event, itemId, now, rolls)
+end
+
+--[[
 	Settings and onboarding (C6b: P2.5, P2.6). Remotes in ReplicatedStorage.Remotes, named as in
 	Shared/Net.luau, made by start() before any profile loads:
 	  GetSettings   (RemoteFunction) () -> Net.Settings?: Profile.settingsOf, defaults filled in
@@ -515,7 +602,11 @@ local function pushOnboarding(userId: number, profile: PlayerProfile)
 	if remote == nil or player == nil or isGone(player) then
 		return
 	end
-	local ok, err = pcall(remote.FireClient, remote, player, Profile.onboardingStatus(profile))
+	local status = Profile.onboardingStatus(profile)
+	-- The egg price depends on the step, so it moves with it (display only; IncomeService's push
+	-- sets the same attribute with the den accrued).
+	player:SetAttribute("EggPrice", Economy.eggCost(profile, status))
+	local ok, err = pcall(remote.FireClient, remote, player, status)
 	if not ok then
 		warn(`[DataService] OnboardingChanged to {userId} failed: {err}`)
 	end
@@ -894,6 +985,34 @@ function DataService.updateOffline(userId: number, fn: (profile: PlayerProfile) 
 		return "held", nil
 	end
 	return offlineWrite(userId, fn)
+end
+
+--[[
+	readSaved(userId, fn): runs fn on a COPY of the latest SAVED data of a player no server here
+	holds, with a plain GetAsync that ignores ProfileStore's ActiveSession lock. It never writes
+	and takes no lock. Because a dead server's lock can strand updateOffline's read until the
+	player loads again, this is for facts a save can only prove by being present (a debit entry:
+	only a lock holder's save writes it). A missing entry proves nothing: the saved data may be
+	older than the holder's memory.
+	Returns "done", result | "held" (loaded here, or Memory mode) | "missing" (no save or template).
+	Errors when the DataStore read fails. It does not retry (unlike offlineWrite's four attempts): the
+	escrow's own backoff drives the next try.
+]]
+function DataService.readSaved(userId: number, fn: (data: any) -> any): (string, any)
+	local mode = DataService.persistence()
+	if mode == nil then
+		error("DataService not started (or still checking DataStore access)", 0)
+	end
+	if mode == "Memory" or sessions[userId] or testProfiles[userId] or testSessions[userId] then
+		return "held", nil
+	end
+	local raw = rawProfiles or DataStoreService:GetDataStore(STORE_NAME)
+	rawProfiles = raw
+	local latest: any = raw:GetAsync(keyFor(userId))
+	if type(latest) ~= "table" or type(latest.MetaData) ~= "table" or isTemplate(latest.Data) then
+		return "missing", nil
+	end
+	return "done", fn(deepCopy(latest.Data))
 end
 
 -- Studio only: a read-only copy of a user's saved profile, or nil (playtest checks).

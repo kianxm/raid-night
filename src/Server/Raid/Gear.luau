@@ -42,6 +42,12 @@
 	  level <0-5>          every player's gear reads as this level ("level off" = the profile's)
 	  use <gearId> [x y z] the first player uses it; the grapple aims at (x, y, z), or 16 studs
 	                       ahead when no point is given
+	  switch <id|all> on|off|default
+	                       override one item's switch (grapple, smoke, decoy, speedCoil, lockpick) or
+	                       the global Config.Gear.enabled ("all"); "default" = what Config says.
+	                       UseGear and UpgradeGear both read it (GearSwitches.luau).
+	                       The UpgradeGear handler itself lives in Services/IncomeService.luau
+	  lockpick on|off|default   alias for "switch lockpick ..."
 	  reset                clear every cooldown and charge
 	  status               the first player's cooldowns, charges and running effects
 ]]
@@ -63,6 +69,7 @@ local Types = require(Shared.Types)
 local Services = script.Parent.Parent.Services
 local DataService = require(Services.DataService) :: any
 local DenWorldService = require(Services.DenWorldService) :: any
+local GearSwitches = require(script.Parent.GearSwitches)
 local Lockdown = require(script.Parent.Lockdown)
 local Pocket = require(script.Parent.Pocket)
 
@@ -80,6 +87,7 @@ export type AsyncContext = {
 export type Api = {
 	remotes: Folder,
 	rootOf: (Player) -> BasePart?,
+	serverMove: (Player, () -> ()) -> (), -- RaidService: charges the client's leg, then runs the server's move (MoveWatch)
 	liveAllowed: () -> boolean, -- RaidService's kill switch check (raids on)
 	isCarryingLive: (Player) -> boolean,
 	asyncOf: (Player) -> AsyncContext?,
@@ -222,12 +230,17 @@ local function levelOf(profile: Types.PlayerProfile, gearId: GearId): number
 	return Profile.gearLevel(profile, gearId)
 end
 
--- Async charges are per raid: a new raid id refills them from the profile's levels.
-local function chargesFor(state: State, ctx: AsyncContext?, profile: Types.PlayerProfile)
-	if ctx == nil or state.chargesRaidId == ctx.raidId then
+-- Async charges are per raid and fill once, at raid start (AsyncRaid calls Gear.fillCharges from
+-- enterPocket). A level-0 item has none. A purchase or upgrade mid-raid changes them only from
+-- the next raid. Outside a raid, or before the fill, a missing count means no charge.
+local function fillCharges(player: Player, raidId: string)
+	local profile = DataService.getProfile(player.UserId)
+	if profile == nil then
 		return
 	end
-	state.chargesRaidId = ctx.raidId
+	local state = stateOf(player)
+	state.chargesRaidId = raidId
+	table.clear(state.charges)
 	for _, id in Profile.GEAR_IDS do
 		state.charges[id] = GearRules.asyncCharges(id, levelOf(profile, id))
 	end
@@ -255,6 +268,22 @@ local function excludeList(): { Instance }
 	return list
 end
 
+-- First hit that can collide: a trigger or border volume (CanCollide false) is not a wall or ground.
+local function raycastSolid(origin: Vector3, direction: Vector3, params: RaycastParams): RaycastResult?
+	local excluded = params.FilterDescendantsInstances
+	for _ = 1, 8 do
+		local hit = workspace:Raycast(origin, direction, params)
+		if hit == nil or hit.Instance.CanCollide then
+			params.FilterDescendantsInstances = excluded
+			return hit
+		end
+		table.insert(excluded, hit.Instance)
+		params.FilterDescendantsInstances = excluded
+	end
+	params.FilterDescendantsInstances = excluded
+	return nil
+end
+
 local function grapple(u: Use): (boolean, string?)
 	if typeof(u.target) ~= "Vector3" then
 		return false, GearRules.Reason.BadRequest
@@ -273,13 +302,13 @@ local function grapple(u: Use): (boolean, string?)
 	params.FilterType = Enum.RaycastFilterType.Exclude
 	params.FilterDescendantsInstances = excludeList()
 	local toTarget = target - from
-	local blocked = workspace:Raycast(from, toTarget, params)
+	local blocked = raycastSolid(from, toTarget, params)
 	if blocked and (blocked.Position - from).Magnitude < toTarget.Magnitude - 1 then
 		return false, GearRules.Reason.NoLineOfSight
 	end
 	local flat = Vector3.new(toTarget.X, 0, toTarget.Z)
 	local probe = target - flat.Unit * GRAPPLE_BACKOFF + Vector3.new(0, 1, 0)
-	local ground = workspace:Raycast(probe, Vector3.new(0, -GROUND_PROBE, 0), params)
+	local ground = raycastSolid(probe, Vector3.new(0, -GROUND_PROBE, 0), params)
 	if not ground then
 		return false, GearRules.Reason.NoLineOfSight -- nothing to stand on
 	end
@@ -308,7 +337,10 @@ local function grapple(u: Use): (boolean, string?)
 	if not character then
 		return false, GearRules.Reason.NotReady
 	end
-	character:PivotTo(CFrame.new(landing) * u.root.CFrame.Rotation)
+	local rotation = u.root.CFrame.Rotation
+	api.serverMove(u.player, function()
+		character:PivotTo(CFrame.new(landing) * rotation)
+	end)
 	push(u.player, {
 		userId = u.player.UserId,
 		gearId = "grapple",
@@ -496,7 +528,6 @@ local function useGear(player: Player, gearId: any, target: any): Net.GearUseRes
 	end
 	local state = stateOf(player)
 	local ctx = api.asyncOf(player)
-	chargesFor(state, ctx, profile)
 	local at = now()
 	local valid = GearRules.isGearId(gearId)
 	local level = if valid then levelOf(profile, gearId) else 0
@@ -510,6 +541,7 @@ local function useGear(player: Player, gearId: any, target: any): Net.GearUseRes
 		carrying = if ctx then ctx.carrying else api.isCarryingLive(player),
 		trapped = if ctx then ctx.trapped else false,
 		picking = state.pick ~= nil,
+		gear = GearSwitches.effective(), -- Config.Gear, or the Studio-only GearTestHook overrides
 	})
 	if not ok then
 		return refuse(reason, state, if valid then gearId else nil, ctx)
@@ -540,7 +572,6 @@ local function getGear(player: Player): { Net.GearSlot }
 	end
 	local state = stateOf(player)
 	local ctx = api.asyncOf(player)
-	chargesFor(state, ctx, profile)
 	local rows: { Net.GearSlot } = {}
 	for _, id in Profile.GEAR_IDS do
 		table.insert(rows, {
@@ -598,6 +629,11 @@ function Gear.pocketDecoy(player: Player, raidId: string): GearRules.Point?
 		return nil
 	end
 	return GearRules.decoyAt(fx.decoy, t, POCKET_BOUND)
+end
+
+-- AsyncRaid, at raid start: fill this raider's charges from their levels right now.
+function Gear.fillCharges(player: Player, raidId: string)
+	fillCharges(player, raidId)
 end
 
 -- A guard reached the raider's decoy.
@@ -773,10 +809,29 @@ local function testHook(command: string, a: any, b: any, c: any, d: any): string
 			return `every player's gear reads as level {level} (server memory only)`
 		end
 		return `level must be 0-{Config.Gear.maxLevel} or "off"`
+	elseif command == "switch" or command == "lockpick" then
+		-- switch <itemId|all> on|off|default; "lockpick on|off|default" is kept as an alias
+		local target, state = a, b
+		if command == "lockpick" then
+			target, state = "lockpick", a
+		end
+		local value: boolean? = if state == "on" then true elseif state == "off" then false else nil
+		if state ~= "on" and state ~= "off" and state ~= "default" then
+			return "usage: switch <grapple|smoke|decoy|speedCoil|lockpick|all> on|off|default"
+		elseif not GearSwitches.set(target, value) then
+			return `unknown switch target {tostring(target)}: use a gear id or "all"`
+		end
+		return `switches: {GearSwitches.describe()} (server memory only)`
 	elseif command == "reset" then
-		for _, state in states do
+		for player, state in states do
 			table.clear(state.readyAt)
-			state.chargesRaidId = nil
+			local ctx = api.asyncOf(player)
+			if ctx then
+				fillCharges(player, ctx.raidId) -- a fresh raid's charges
+			else
+				state.chargesRaidId = nil
+				table.clear(state.charges)
+			end
 		end
 		return "cooldowns and charges cleared"
 	end

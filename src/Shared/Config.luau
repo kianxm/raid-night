@@ -2,9 +2,9 @@
 --[[
 	Config: every tuning knob in one place.
 
-	Values are the launch defaults from the design doc. Later, the server can overlay live
-	values from a config DataStore so tuning never needs a publish; pure modules always read
-	from this table (or an overlay with the same shape), never from hard-coded numbers.
+	Values are the launch defaults from the design doc. Config.Flags are the committed ceiling:
+	FlagService (server) lowers them live from Experience Configs, never raises them. Pure
+	modules always read from this table, never from hard-coded numbers.
 ]]
 
 local HOUR = 3600
@@ -30,6 +30,16 @@ local Config = {
 		purchases = false, -- Robux products (Phase 2)
 		trading = false, -- trading (post-launch)
 		notifications = false, -- experience notifications (Phase 2)
+		events = false, -- night events (F23). On only in the owner's week-two publish, with the dates
+	},
+
+	-- Live kill switches (F22): FlagService reads Experience Configs keys `keyPrefix .. flagName`.
+	LiveFlags = {
+		pollSeconds = 30, -- backup poll for a changed config
+		firstLoadWaitSeconds = 5, -- start() waits this long for the first read
+		retryBaseSeconds = 5, -- first retry after a failed read; doubles each time
+		retryMaxSeconds = 60,
+		keyPrefix = "flag_",
 	},
 
 	Loot = {
@@ -65,7 +75,7 @@ local Config = {
 
 	Raid = {
 		durationSeconds = 180,
-		lockTtlSeconds = 240, -- MemoryStore raid lock expiry; must exceed durationSeconds
+		lockTtlSeconds = 360, -- MemoryStore raid lock expiry: durationSeconds + stream-in + the escrow wait (about 2 min worst case) with margin; the escape also refreshes it
 		stolenTradeLockSeconds = 24 * HOUR,
 	},
 
@@ -81,6 +91,15 @@ local Config = {
 		-- Studs from the raider's root part to the pad centre: how close a raider must be to start
 		-- a grab, and to stay for the whole hold (decision D-018).
 		grabRange = 10,
+		-- Approach check: a raider who covers more ground than this on X/Z within the lag window
+		-- (a teleport, not a walk) cannot start a grab for approachBlockSeconds. The budget refills
+		-- at approachMaxSpeed and holds approachLagSeconds of it plus approachSlackStuds, so a lag
+		-- spike inside that allowance is not a jump. Vertical movement is ignored.
+		approachMaxSpeed = 32, -- studs/s: twice the base walk speed, room for a speed coil
+		approachLagSeconds = 1, -- seconds of movement a lag freeze may bank
+		approachSlackStuds = 6, -- extra studs of allowance
+		spawnGraceSeconds = 2, -- a new character is placed by the server: no grab, no charge this long
+		approachBlockSeconds = 3, -- grabs refused (TooFast) this long after a jump
 		-- Live loss rules (decision D-031). The next three are launch guesses; tuned in Phase 3 (P3.9).
 		-- After a live loss nobody can grab from that den for this long (RaidService memory).
 		postLossSafetySeconds = 60,
@@ -127,6 +146,10 @@ local Config = {
 		-- D-061 (2): VIP's Glow bonus counts online only; offline income accrues unboosted.
 		vipBoostsOffline = false,
 		autoCollectSeconds = 30, -- auto-collect pass: banks stored Glow this often while online
+		-- Pass ownership at join: when UserOwnsGamePassAsync ERRORS, the pass counts as not owned and
+		-- the check is retried after each of these delays (seconds), until the player leaves or the
+		-- list runs out. A clean "not owned" answer is final and never retried.
+		passCheckBackoffSeconds = { 2, 5, 15, 45, 120, 300 },
 		-- The weekly event the event pass is sold for. "" = no event running: not offered.
 		currentEventId = "",
 		-- Game passes: ownership is a MarketplaceService check, never saved.
@@ -172,8 +195,8 @@ local Config = {
 		maxDenLevel = 50,
 		upgradeCostBase = 500,
 		upgradeCostGrowth = 1.35, -- cost(level) = base * growth^(level - 1)
-		eggPriceBase = 150,
-		eggPriceGrowth = 1.32, -- egg price scales with den level
+		eggPriceBase = 400,
+		eggPriceGrowth = 1.26, -- egg price scales with den level
 		rebirthMinTier = "Legendary", -- must own at least one critter of this tier or higher
 		-- Highest tier a bought egg can hatch. Tiers up to it keep their EggOdds ratios,
 		-- renormalized (Economy.rollTierUpTo). Phase 0-1 used "Uncommon"; Phase 2 raised it to
@@ -186,8 +209,9 @@ local Config = {
 		-- While a player's next onboarding step is "buyEgg", their paid egg costs this many Glow
 		-- instead of Economy.eggPrice (Economy.paidEggPrice). Buying it completes that step, and
 		-- steps only move forward, so it is one egg per player, ever. Same odds as any paid egg.
-		-- 50 puts the second egg at about 1:05 for a 1 Glow/s starter critter (tools/sim/onboarding).
-		buyEggPrice = 50,
+		-- 10 equals the jar level at which the Collect hint fires, so the first Collect banks the whole price
+		-- (design/decisions/first-collect-wait.md; tools/sim/onboarding).
+		buyEggPrice = 10,
 	},
 
 	Matchmaking = {
@@ -227,7 +251,7 @@ local Config = {
 				maxRise = 6, -- studs the landing may sit above the take-off: no roofs, no walls
 			},
 			smoke = {
-				price = 1500,
+				price = 2100,
 				cooldownSeconds = 35,
 				cooldownSecondsPerLevel = -2,
 				asyncCharges = 1,
@@ -239,7 +263,7 @@ local Config = {
 				tagRangeShare = 0.5, -- a live carrier inside smoke is tagged at this share of tagRange
 			},
 			decoy = {
-				price = 2000,
+				price = 2400,
 				cooldownSeconds = 30,
 				cooldownSecondsPerLevel = -2,
 				asyncCharges = 1,
@@ -262,7 +286,7 @@ local Config = {
 			lockpick = { -- live raids only (GearRules.LIVE_ONLY)
 				-- Kill switch for the lockpick alone (D-068): picking a Lockdown narrows D-013, so it
 				-- ships switchable. false: UseGear("lockpick") is refused (SwitchedOff).
-				enabled = true,
+				enabled = false, -- off at launch, DECISIONS 2026-11-30; testers turn it on in a playtest only
 				price = 5000,
 				cooldownSeconds = 90,
 				cooldownSecondsPerLevel = -5,
@@ -287,6 +311,92 @@ local Config = {
 	Escrow = {
 		appliedTransferRetentionSeconds = 7 * DAY, -- never applied to a raid that is still open
 		maxRaidIdLength = 43, -- DataStore keys are at most 50 characters, minus "Escrow_"; a GUID is 36
+	},
+
+	-- Generated critter meshes (Data/CritterModels `mesh`): the largest dimension is fitted to the tier's
+	-- placeholder size times this factor, so a real critter stands on a pad like its placeholder did.
+	-- fitFactor 2.05: the widest mesh (an Uncommon, 2.4 * f across) leaves 6 - 4.92 = 1.08 studs to the
+	-- next pad (pads are 6 apart across a row, 7 between rows). Rare+ have no meshes yet: re-measure first.
+	-- The fill light is one extra PointLight per mesh critter, above it, so a den of N critters costs N
+	-- dynamic lights and no map lights (the map budget in BOARD.md F18 is unchanged).
+	CritterMesh = {
+		fitFactor = 2.05,
+		fillLightColor = "#BFE3FF", -- style-bible cool moonlight (same blue as the Moonlit rim)
+		fillLightBrightness = 1.5,
+		fillLightRange = 14, -- studs
+		fillLightHeight = 1.5, -- studs above the top of the critter
+	},
+
+	--[[
+		Night events (F23). Built once; each later event is one more row in `list`. Read by the pure
+		module Shared/Events and by EventService only. startsAt/endsAt are unix seconds UTC; 0 and 0
+		= not scheduled = off, so the committed row never runs until the owner sets real dates (in
+		the same publish that sets Flags.events = true). A window longer than maxWindowSeconds, or
+		reversed, is bad data and counts as off. Lighting keys are allowlisted (Events.LIGHTING_KEYS,
+		ATMOSPHERE_KEYS, SKY_KEYS); colours are "#RRGGBB". music.id 0 = no music; a non-zero id must
+		be approved in assets/LEDGER.md. Weights sum to 1; the event panel reads the same tables the
+		server rolls. Ids are permanent save keys: never reuse or rename one.
+	]]
+	Events = {
+		tickSeconds = 1, -- the event clock
+		pickupCheckSeconds = 0.2, -- the wisp range check
+		maxWindowSeconds = 7 * DAY,
+		dailyShardCap = 600, -- Moon Shards a player can earn per UTC day (safety cap against farming)
+		list = {
+			{
+				id = "haunted_moon_1",
+				name = "Haunted Moon",
+				startsAt = 0,
+				endsAt = 0,
+				lighting = {
+					ClockTime = 0,
+					Brightness = 1.2,
+					Ambient = "#463C78",
+					OutdoorAmbient = "#5A5096",
+					ColorShift_Top = "#9B6BFF",
+					FogColor = "#3A1058",
+					FogStart = 120,
+					FogEnd = 600,
+					atmosphere = { Density = 0.35, Color = "#5B2A86", Decay = "#1A0826", Glare = 0, Haze = 1.5 },
+					sky = { MoonAngularSize = 30 }, -- the large pale moon
+				},
+				music = { id = 1840868658, volume = 0.4 },
+				wisps = {
+					spawnTag = "WispSpawn",
+					spawnEverySeconds = 12,
+					maxAlive = 6,
+					lifetimeSeconds = 60,
+					pickupRange = 6,
+					odds = {
+						{ kind = "Faint", weight = 0.75, shards = 1 },
+						{ kind = "Bright", weight = 0.2, shards = 3 },
+						{ kind = "Haunted", weight = 0.05, shards = 10 },
+					},
+				},
+				raidShards = { escape = 5, revengeEscape = 8 },
+				shop = {
+					{
+						id = "moon_egg",
+						kind = "egg",
+						price = 60,
+						mutationOdds = {
+							{ mutation = "None", weight = 0.5 },
+							{ mutation = "Shiny", weight = 0.3 },
+							{ mutation = "Moonlit", weight = 0.13 },
+							{ mutation = "Haunted", weight = 0.06 },
+							{ mutation = "Golden", weight = 0.01 },
+						},
+					},
+					{
+						id = "midnight_mew",
+						kind = "critter",
+						speciesId = "midnight_mew",
+						price = 400,
+						limitPerEvent = 1,
+					},
+				},
+			},
+		},
 	},
 
 	Notifications = {

@@ -62,6 +62,8 @@ how *this* game's code works, this file wins. Lessons in the vault's `Lessons/` 
 | Sync to Studio | `rojo serve`, then connect the Rojo plugin |
 
 ## Workflow
+- The producer runs unattended: it decides open questions from the playbook, records them in
+  `DECISIONS.md`, and stops only at Gate C (the owner plays it) and Gate D (publish).
 - One feature at a time, through the `build-feature` skill. One agent at a time on Studio.
 - Work on `main`. Commit at every handoff. No worktrees, no stacked pull requests.
 - Done means: the four commands above are clean, no errors in client or server Output during a

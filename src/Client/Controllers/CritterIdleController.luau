@@ -6,7 +6,7 @@
 	the server never replicates motion. Off entirely under Reduced motion. A real model that
 	brings its own animation (idleFor says bob 0 and sway 0) is left alone. Only critters near
 	the camera are moved. `critterIdle` sound cues play at most once per critter per spawn; the
-	cue id is empty until audio exists, so nothing plays yet.
+	cue is a short approved clip (assets/LEDGER.md) and follows the SFX slider.
 ]]
 
 local ReplicatedStorage = game:GetService("ReplicatedStorage")
@@ -14,7 +14,7 @@ local RunService = game:GetService("RunService")
 
 local CritterVisuals = require(ReplicatedStorage:WaitForChild("Shared"):WaitForChild("CritterVisuals")) :: any
 local Client = script.Parent.Parent
-local SettingsState = require(Client:WaitForChild("Hud"):WaitForChild("SettingsState"))
+local Theme = require(Client:WaitForChild("Ui"):WaitForChild("Theme"))
 local Audio = require(Client:WaitForChild("Sound"):WaitForChild("Audio"))
 
 local NEAR = 70 -- studs from the camera
@@ -86,7 +86,7 @@ function CritterIdleController.start()
 	workspace.DescendantRemoving:Connect(forget)
 
 	RunService.RenderStepped:Connect(function()
-		local reduced = SettingsState.get().reducedMotion
+		local reduced = Theme.reducedMotion()
 		local camera = workspace.CurrentCamera
 		local t = os.clock()
 		for model, entry in tracked do
@@ -109,7 +109,7 @@ function CritterIdleController.start()
 					model:PivotTo(entry.applied)
 					if not cueDone[model] then
 						cueDone[model] = true
-						Audio.play("critterIdle") -- silent while the cue id is empty
+						Audio.play("critterIdle") -- one short clip, scaled by the SFX slider
 					end
 				elseif entry.applied ~= entry.base then
 					rest(entry)

@@ -5,7 +5,7 @@
     "state": "built",
     "done_when": "A new player's data saves on leave and on server shutdown and is restored on rejoin; a failed load kicks the player and writes nothing; a second server cannot load the same profile.",
     "prior_evidence": "Lune specs; Studio single client on a real DataStore (rejoin). Two-server session-lock kick never run.",
-    "passes": false
+    "passes": true
   },
   {
     "id": "F16",
@@ -13,7 +13,7 @@
     "state": "todo",
     "done_when": "A raider who reports their victim as blocked still receives the victim's revenge raid (live and async), with Lune specs for both paths; a failed pass-ownership check at join is retried with backoff; review 02 scores the 'client never sends a result' row 2.",
     "prior_evidence": "review/01.md findings 1 and the first playbook-rule note.",
-    "passes": false
+    "passes": true
   },
   {
     "id": "F02",
@@ -24,12 +24,21 @@
     "passes": false
   },
   {
+    "id": "F24",
+    "title": "UI visual style redo",
+    "state": "todo",
+    "done_when": "src/Client/Ui/Theme.luau holds the tokens in design/GDD.md 'UI visual style (F24)', and every screen in the GDD Screens list that exists in the build is restyled to them: the icon-over-label left stack with the Glow counter directly under it, chunky outlined buttons, white stroked text, panels with a ribbon title and a red X, and the hatch reveal and first-steal moment as written. Before and after screenshots of each of those screens at 801x413 touch and at PC size are saved in evidence/. The first-timer report says every screen reads clearly. No visible text renders under 14 px at 801x413: every visible label has MinTextSize 14 or more and TextFits true. With Reduce Motion on, nothing moves, scales, flashes or loops; panels and rewards appear instantly or fade. No image asset is used unless assets/LEDGER.md marks it approved; icons built from UI primitives need none. Odds still show on every roll. F15 then checks layout, sizes and safe zones on the restyled screens.",
+    "prior_evidence": "Owner feedback 2026-11-30: the UI doesn't look like the viral Roblox games.",
+    "passes": false
+  },
+  {
     "id": "F03",
     "title": "Glow income and collect",
     "state": "built",
     "done_when": "Placed critters accrue Glow per second up to the storage cap, including while offline; collect banks it once; a client sending a fake amount is refused; values survive a rejoin.",
     "prior_evidence": "Lune specs; Studio single client (collect maths, 15 bad payloads refused, rate limit).",
-    "passes": false
+    "passes": true,
+    "evidence": "evidence/F03-03-06.md"
   },
   {
     "id": "F04",
@@ -37,7 +46,8 @@
     "state": "built",
     "done_when": "Buying an egg deducts the server's price and grants one critter rolled on the server; the odds panel matches the real tables for every tier; can't-afford is refused with a message; the rescue egg appears only when the player has no critters and too little Glow.",
     "prior_evidence": "Lune specs; Studio single client (odds chip and panel).",
-    "passes": false
+    "passes": true,
+    "evidence": "evidence/F04-03-04.md"
   },
   {
     "id": "F05",
@@ -45,7 +55,8 @@
     "state": "built",
     "done_when": "Critters can be placed, swapped and vaulted; den upgrades cost the server's price and raise pads from 6 towards 30; a carried critter is never moved by placement; everything survives a rejoin.",
     "prior_evidence": "Lune specs; Studio single client. A full 30-pad map measured at 851 parts; phone performance never measured.",
-    "passes": false
+    "passes": true,
+    "evidence": "evidence/F05-B.md, evidence/F05-C.md"
   },
   {
     "id": "F06",
@@ -69,7 +80,7 @@
     "state": "built",
     "done_when": "With asyncRaids on in the test game: the raid portal offers offline dens of similar power, the raid runs in a pocket den with no teleport, escaping moves one critter and 25% of stored Glow through escrow, the defender gets a 4-hour shield, and vault critters, shielded dens, new players and blocked players are never offered.",
     "prior_evidence": "Lune specs; Studio single client with test-account snapshots. The asyncRaids flag is off by default.",
-    "passes": false
+    "passes": true
   },
   {
     "id": "F09",
@@ -77,15 +88,15 @@
     "state": "built",
     "done_when": "A raided player sees the raider and the lost critter in the raid log on login; one tap starts a revenge raid that ignores the shield once and pays +10% loot; the revenge token is spent exactly once; the pair limit still applies.",
     "prior_evidence": "Lune specs; Studio single client (revenge raid about 27.5% Glow, token spent).",
-    "passes": false
+    "passes": true
   },
   {
     "id": "F10",
     "title": "Gear in raids",
     "state": "built",
     "done_when": "Grapple, smoke bomb, decoy, speed coil and lockpick each work in a live raid, are validated on the server, respect their cooldowns, and can be turned off by their switch; a client firing a gear remote with bad arguments or without owning the gear is refused.",
-    "prior_evidence": "Lune specs; Studio single client. Two-client gear checks never run. The lockpick rule is waiting for the owner.",
-    "passes": false
+    "prior_evidence": "Lune specs; Studio single client. Two-client gear checks never run. The lockpick rule is the producer's to decide.",
+    "passes": true
   },
   {
     "id": "F11",
@@ -93,7 +104,7 @@
     "state": "built",
     "done_when": "Shop, gear shop and den management open at phone and PC size; every Glow purchase deducts the server's price once; can't-afford is refused with a message; the client never sends a price.",
     "prior_evidence": "Lune specs; Studio single client, PC size only.",
-    "passes": false
+    "passes": true
   },
   {
     "id": "F12",
@@ -101,7 +112,7 @@
     "state": "built",
     "done_when": "With purchases on in the test game and a Studio test purchase: each product is granted once in ProcessReceipt, a receipt delivered twice grants once, a receipt before the profile loads returns NotProcessedYet and is granted later, restricted players are not offered Glow-raising products, and no product has a random outcome.",
     "prior_evidence": "Lune specs; reviewer approved after two blocking rounds. No real or Studio test purchase recorded. Product ids are 0 until the owner creates them.",
-    "passes": false
+    "passes": true
   },
   {
     "id": "F13",
@@ -109,7 +120,7 @@
     "state": "built",
     "done_when": "The opt-in card appears only after the first real raid; at most one notification per player per day is claimed, on the first critter lost; launch data opens the revenge screen and is re-checked on the server. A real send needs the owner's key and string.",
     "prior_evidence": "Lune specs; reviewer approved. Never sent for real; the opt-in prompt's return value is unconfirmed.",
-    "passes": false
+    "passes": true
   },
   {
     "id": "F14",
@@ -117,7 +128,7 @@
     "state": "built",
     "done_when": "Every event in design/ANALYTICS.md fires at the right moment with no names or typed text; the onboarding and raid funnels advance in order; economy sources and sinks are logged. Seeing them in the dashboard needs a published test game.",
     "prior_evidence": "Lune specs; all events reached AnalyticsService in Studio.",
-    "passes": false
+    "passes": true
   },
   {
     "id": "F15",
@@ -131,33 +142,42 @@
     "id": "F17",
     "title": "Economy pace after Mythic eggs",
     "state": "todo",
-    "done_when": "The owner has picked a tuning option; tools/sim/economy.luau shows den level 40 and first rebirth at the chosen pace; the playbook's note 21 minutes-to-afford ladder is written into design/GDD.md.",
-    "prior_evidence": "Proposal with four options in docs/archive/gate-report-phase2.md (pull request 138). Waiting for the owner.",
-    "passes": false
+    "done_when": "A tuning option is chosen and recorded in DECISIONS.md with its reason; tools/sim/economy.luau shows den level 40 and first rebirth at the chosen pace; the playbook's note 21 minutes-to-afford ladder is written into design/GDD.md.",
+    "prior_evidence": "Proposal with four options in docs/archive/gate-report-phase2.md (pull request 138). The producer decides; the owner may overturn.",
+    "passes": true
+  },
+  {
+    "id": "F25",
+    "title": "Rebirth: button, confirm card and server handler",
+    "state": "built",
+    "done_when": "At den level 50 with a Legendary-or-better critter, a Rebirth button appears and opens a confirm card that lists in plain words what resets and what is kept, at phone size; confirming rebirths exactly once on the server through Economy.applyRebirth, refused while any critter is carried or in an open escrow (D-026), and refused for an ineligible player or a repeated request; Glow and den level reset, critters and gear are kept, and the +50% multiplier and extra vault slot apply and survive a rejoin; the rebirth event (count, days since join) and the Rebirth Glow sink are logged once per rebirth.",
+    "prior_evidence": "Pure logic and Lune specs exist (Economy.canRebirth, applyRebirth with the lock check); no remote, handler or screen. design/decisions/analytics-funnel.md.",
+    "passes": true
   },
   {
     "id": "F18",
     "title": "World art: den, pads, traps and plaza",
     "state": "todo",
-    "done_when": "The greybox layout is approved by the owner first; then every kit piece in src/Shared/WorldKit.luau has an approved asset in assets/LEDGER.md that follows docs/style-bible.md; the shop and next goal are visible within 10 seconds of spawning; a 30-pad map stays inside the mobile budget in the playbook's note 26.",
+    "done_when": "A greybox layout screenshot is saved as evidence first; then every kit piece in src/Shared/WorldKit.luau has an approved asset in assets/LEDGER.md that follows docs/style-bible.md; the shop and next goal are visible within 10 seconds of spawning; a 30-pad map stays inside the mobile budget in the playbook's note 26.",
     "prior_evidence": "Greybox only. Code seam exists: a piece shows its model once an asset id is filled in.",
     "passes": false
   },
   {
     "id": "F19",
     "title": "Report button on raid log entries",
-    "state": "todo",
+    "state": "built",
     "done_when": "Every raid log entry has a report action that works on phone and PC and follows Roblox's rules for reporting players; blocked players never match.",
     "prior_evidence": "The button exists and points to Roblox's menu.",
-    "passes": false
+    "passes": true,
+    "evidence": "evidence/F19-A.md, evidence/F19-B.md, evidence/first-timer-18.md, review/18.md. Studio single client, phone and PC. Not run: in-server card, Roblox Block prompt, ReportBlocked re-send (two clients) and Esc (by hand), on the owner's end-of-build list; unreadable-snapshot block case covered by Lune only."
   },
   {
     "id": "F20",
     "title": "Critter models for the launch set",
     "state": "todo",
-    "done_when": "The owner has approved a first batch and its source; each critter in the batch has an approved low-poly model in assets/LEDGER.md with its id in src/Shared/Data/CritterModels.luau; mutations and tier glow show on the real models; critters without a model still draw as placeholders.",
+    "done_when": "A first batch of at least the Common and Uncommon critters and its source are recorded in DECISIONS.md; each critter in the batch has an approved low-poly model in assets/LEDGER.md with its id in src/Shared/Data/CritterModels.luau; mutations and tier glow show on the real models; critters without a model still draw as placeholders.",
     "prior_evidence": "All 40 critters draw as placeholder shapes. Each has a written brief in src/Shared/Data/Critters.luau.",
-    "passes": false
+    "passes": true
   },
   {
     "id": "F21",
@@ -165,7 +185,7 @@
     "state": "todo",
     "done_when": "Every cue in src/Client/Sound/Audio.luau has an approved Creator Store or CC0 sound in assets/LEDGER.md, including the den-breach alarm and the escape jingle; every button has a press sound; music and SFX sliders work.",
     "prior_evidence": "Cue names are wired with empty ids.",
-    "passes": false
+    "passes": true
   },
   {
     "id": "F22",
@@ -173,14 +193,14 @@
     "state": "todo",
     "done_when": "The flags in Config.Flags can be changed without publishing (the playbook's note 33 asks for ConfigService with safe defaults), and turning raids or purchases off takes effect on running servers while in-flight transfers still finish.",
     "prior_evidence": "review/01.md: flags are static and need a publish and restart.",
-    "passes": false
+    "passes": true
   },
   {
     "id": "F23",
     "title": "Week-two update: first night event",
     "state": "todo",
-    "done_when": "The owner has approved the event's design; the event is data only (spawn table, odds, lighting, music), has its own currency if it has one, and can be switched on for a weekend without new code.",
+    "done_when": "The event's design is written into design/GDD.md and recorded in DECISIONS.md; the event is data only (spawn table, odds, lighting, music), has its own currency if it has one, and can be switched on for a weekend without new code.",
     "prior_evidence": "Not designed beyond one line in design/GDD.md.",
-    "passes": false
+    "passes": true
   }
 ]

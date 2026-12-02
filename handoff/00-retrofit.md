@@ -32,7 +32,7 @@ luau-analyze src/Shared/*.luau src/Shared/Data/*.luau
 ```
 
 ## Open questions
-All in `BOARD.md` under "Waiting for the owner".
+All in `BOARD.md`: "The producer decides" and "Only the owner can".
 
 ## Not done
 - Nothing was run in Studio during the retrofit.

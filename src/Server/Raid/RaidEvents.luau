@@ -57,6 +57,16 @@ local function notifications(): any?
 	return if ok and type(service) == "table" then service else nil
 end
 
+-- EventService, found by name like NotificationService: a missing or broken one never reaches a raid.
+local function eventService(): any?
+	local module = Services:FindFirstChild("EventService")
+	if not (module and module:IsA("ModuleScript")) then
+		return nil
+	end
+	local ok, service = pcall(require, module)
+	return if ok and type(service) == "table" then service else nil
+end
+
 local function tierOf(speciesId: string?): string
 	local species = if speciesId then CritterCatalog.get(speciesId) else nil
 	return if species then species.tier else "None"
@@ -145,8 +155,9 @@ end
 	async escape). Counts it on the raider's loaded profile through DataService (never a write
 	here; data's count is idempotent per raidId) and gives NotificationService the new lifetime
 	count for the opt-in prompt. Never the tutorial. Callers push RaidEnded before calling this.
+	`isRevenge` is the escape's own revenge flag; it picks the night event's escape shards (F23).
 ]]
-function RaidEvents.succeeded(userId: number, raidId: string)
+function RaidEvents.succeeded(userId: number, raidId: string, isRevenge: boolean?)
 	local count = DataService.countSuccessfulRaid -- data's API (handoff); skipped until it exists
 	if type(count) ~= "function" then
 		return
@@ -156,9 +167,20 @@ function RaidEvents.succeeded(userId: number, raidId: string)
 		warn(`[RaidEvents] countSuccessfulRaid for {userId} failed: {lifetime}`)
 		return
 	end
+	if type(lifetime) ~= "number" then
+		return -- not counted (not loaded here, bad raidId or already counted): nothing below runs twice
+	end
+	-- Night event shards (F23), once per raidId by the same gate, after escrow credited the loot.
+	local events = eventService()
+	if events and type(events.onEscape) == "function" then
+		local granted, err = pcall(events.onEscape, userId, raidId, isRevenge == true)
+		if not granted then
+			warn(`[RaidEvents] onEscape for {userId} failed: {err}`)
+		end
+	end
 	local player = Players:GetPlayerByUserId(userId)
 	local service = notifications()
-	if type(lifetime) == "number" and player and service and type(service.onSuccessfulRaid) == "function" then
+	if player and service and type(service.onSuccessfulRaid) == "function" then
 		local sent, err = pcall(service.onSuccessfulRaid, player, lifetime)
 		if not sent then
 			warn(`[RaidEvents] onSuccessfulRaid for {userId} failed: {err}`)

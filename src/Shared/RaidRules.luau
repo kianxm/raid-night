@@ -34,6 +34,7 @@ RaidRules.Reason = table.freeze({
 	DefenderLossCap = "DefenderLossCap",
 	PairLimit = "PairLimit",
 	RevengeExpired = "RevengeExpired",
+	RevengeBusy = "RevengeBusy", -- the token is live but an earlier escape on it has not settled
 	NotInSnapshot = "NotInSnapshot",
 	NotStealable = "NotStealable",
 	-- Live stealing (decision D-003)
@@ -46,6 +47,7 @@ RaidRules.Reason = table.freeze({
 	NothingOnPad = "NothingOnPad",
 	CritterBusy = "CritterBusy", -- already carried (or on its way through escrow)
 	OutOfRange = "OutOfRange",
+	TooFast = "TooFast", -- the raider just moved impossibly fast (a teleport in): MoveWatch
 	LockdownActive = "LockdownActive",
 	LockdownCooldown = "LockdownCooldown",
 	-- Live loss rules (decision D-031)
@@ -56,6 +58,7 @@ RaidRules.Reason = table.freeze({
 	AlreadyRaiding = "AlreadyRaiding", -- the raider is in a raid, starting one, or carrying live
 	NoSnapshot = "NoSnapshot", -- no snapshot saved, or it could not be read
 	Blocked = "Blocked", -- one of the two blocked the other
+	OutOfBand = "OutOfBand", -- the den's power is outside the raider's matchmaking bands (not revenge)
 	DefenderOnline = "DefenderOnline", -- the owner is online: raided live, never async (D-043)
 	PresenceUnknown = "PresenceUnknown", -- the presence read failed: they may be online (fail closed)
 	Locked = "Locked", -- another raider holds the defender's raid lock
@@ -98,6 +101,25 @@ function RaidRules.pairCount(profile: PlayerProfile, otherUserId: number, now: n
 	return profile.pairRaidsToday[tostring(otherUserId)] or 0
 end
 
+-- What StartRaid tells the client about a refusal. Only these codes leave the server; every other
+-- reason (Blocked, NoSnapshot, DefenderOnline, PresenceUnknown, ...) is "Unavailable", so the
+-- reply never hints at a block list or at who is online. Protection and the loss cap read as a shield.
+local PUBLIC_REFUSALS: { [string]: string } = {
+	Shielded = "Shielded",
+	NewPlayerProtection = "Shielded",
+	DefenderLossCap = "Shielded",
+	OutOfBand = "OutOfBand",
+	Locked = "Locked",
+	PairLimit = "PairLimit",
+	SwitchedOff = "SwitchedOff",
+	RevengeExpired = "RevengeExpired",
+	RevengeBusy = "Busy", -- not "Expired": the token is still live
+}
+
+function RaidRules.publicRefusal(reason: string?): string
+	return PUBLIC_REFUSALS[reason or ""] or "Unavailable"
+end
+
 --[[
 	Can `raider` start an async raid on the den in `snapshot`?
 
@@ -127,7 +149,9 @@ function RaidRules.canRaid(
 		return false, RaidRules.Reason.NewPlayerProtection
 	end
 
-	-- Revenge may ignore the target's shield, once per token.
+	-- Revenge may ignore the target's shield. The token is spent when the escape's credit moves
+	-- something (Escrow.luau, D-054), and an unsettled escape blocks a second raid on it
+	-- (AsyncStart.revengeSettling), so shieldBypassUsed is never set: it only orders the targets.
 	local bypassShield = revenge ~= nil and not revenge.shieldBypassUsed
 	if now < snapshot.shieldUntil and not bypassShield then
 		return false, RaidRules.Reason.Shielded
@@ -231,6 +255,7 @@ export type LiveGrab = {
 	-- (RaidService), never persisted: live steals are same-server. nil = none this server session.
 	lastLiveLossAt: number?,
 	distance: number, -- raider root part to the pad, server positions
+	recentJump: boolean?, -- MoveWatch: the raider's movement was impossible in the last few seconds
 	now: number, -- unix seconds: the owner's daily counters and the post-loss safety window
 }
 
@@ -431,6 +456,9 @@ function RaidRules.canGrabLive(g: LiveGrab): (boolean, string?, Critter?)
 	end
 	if not (g.distance <= Config.LiveRaid.grabRange) then -- also refuses NaN
 		return false, RaidRules.Reason.OutOfRange, nil
+	end
+	if g.recentJump then
+		return false, RaidRules.Reason.TooFast, nil
 	end
 	return true, nil, critter
 end
@@ -732,8 +760,15 @@ export type AsyncStart = {
 	snapshot: DenSnapshot?, -- nil = none saved or unreadable
 	raiderBlocked: { number }?, -- the raider's reported Roblox block list
 	defenderOnline: boolean, -- a player in this server, or fresh presence anywhere
+	inBand: boolean, -- Matchmaking.inBand(raider's power, snapshot.power): the target list's band filter
 	defenderLossesToday: number, -- from the live profile when this server has it, else 0
 	revengeRaidId: string?,
+	-- The raider's token is tied up in an earlier revenge escape that has not settled (its Open_
+	-- escrow record, or this server's escape still running): refused as RevengeExpired.
+	revengeSettling: boolean?,
+	-- Why the defender's raid lock would refuse this raid ("Locked" or "Shielded"), read before the
+	-- private checks so those answers never prove the owner is offline. nil = the lock is free.
+	lockRefusal: string?,
 	now: number,
 }
 
@@ -804,13 +839,10 @@ function RaidRules.canStartAsync(a: AsyncStart): (boolean, string?, RevengeToken
 	if snapshot == nil or snapshot.userId ~= a.targetUserId then
 		return false, RaidRules.Reason.NoSnapshot, nil
 	end
-	local theyBlock = snapshot.blockedUserIds ~= nil and table.find(snapshot.blockedUserIds, raider.userId) ~= nil
-	local iBlock = a.raiderBlocked ~= nil and table.find(a.raiderBlocked, a.targetUserId) ~= nil
-	if theyBlock or iBlock then
-		return false, RaidRules.Reason.Blocked, nil
-	end
-	if a.defenderOnline then
-		return false, RaidRules.Reason.DefenderOnline, nil
+	local isRevenge = a.revengeRaidId ~= nil
+	-- Similar power, as the portal list filters it. A revenge raid names its target: exempt.
+	if not isRevenge and not a.inBand then
+		return false, RaidRules.Reason.OutOfBand, nil
 	end
 	local token: RevengeToken? = nil
 	if a.revengeRaidId ~= nil then
@@ -818,13 +850,32 @@ function RaidRules.canStartAsync(a: AsyncStart): (boolean, string?, RevengeToken
 		if token == nil or token.targetUserId ~= a.targetUserId then
 			return false, RaidRules.Reason.RevengeExpired, nil
 		end
+		if a.revengeSettling == true then
+			return false, RaidRules.Reason.RevengeBusy, nil -- the token is live, an earlier escape on it is settling
+		end
 	end
 	local ok, reason = RaidRules.canRaid(raider, snapshot, a.defenderLossesToday, a.now, token)
 	if not ok then
 		return false, reason, nil
 	end
+	-- The lock's own refusal is public too, so it comes before the private facts below.
+	if a.lockRefusal ~= nil then
+		return false, a.lockRefusal, nil
+	end
 	if #RaidRules.pocketView(snapshot) == 0 then
 		return false, RaidRules.Reason.NothingOnPad, nil
+	end
+	-- Private facts last: a refusal the client can see (OutOfBand, Shielded, ...) must not imply
+	-- the owner is offline or has not blocked the caller (publicRefusal says Unavailable for these).
+	-- A revenge ignores the target's block list (the target is the original raider, who must not
+	-- cancel the revenge by blocking the victim). The revenger's own list still refuses it.
+	local theyBlock = snapshot.blockedUserIds ~= nil and table.find(snapshot.blockedUserIds, raider.userId) ~= nil
+	local iBlock = a.raiderBlocked ~= nil and table.find(a.raiderBlocked, a.targetUserId) ~= nil
+	if iBlock or (theyBlock and not isRevenge) then
+		return false, RaidRules.Reason.Blocked, nil
+	end
+	if a.defenderOnline then
+		return false, RaidRules.Reason.DefenderOnline, nil
 	end
 	return true, nil, token
 end
@@ -1013,9 +1064,11 @@ export type EscapeOutcome = {
 	What an async escape's EscrowService.transferAsync result means for the raider (P1.3b).
 	`credit` is the raider profile's appliedTransfers entry for the raid, read after the call:
 	the real outcome, never the snapshot. The escrow debit may land Glow only (the critter left
-	its pad, or the den hit its daily loss cap) or nothing. An Async debit always records the
-	defender's shield, revenge token and log (Escrow.debitDefender), so Committed and InFlight
-	both shield the den. "Refused" (or anything else) moved nothing.
+	its pad, or the den hit its daily loss cap) or nothing. A debit that took something records
+	the defender's shield, revenge token and log (Escrow.debitDefender), so Committed and InFlight
+	both shield the den. An empty debit on an already shielded den records nothing, but the escape
+	still reports now + the shield (it may run past the profile's; contracts, Async raids).
+	"Refused" (or anything else) moved nothing.
 ]]
 function RaidRules.asyncEscapeOutcome(
 	status: string,

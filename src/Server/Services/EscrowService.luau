@@ -7,7 +7,7 @@
 
 	Public API (everything else is private):
 	  canStartTransfer(kind, isRevenge?)  may a NEW transfer start? Escrow.canStartTransfer with
-	                          Config.Flags: `raids` is the master switch; "Async" and revenge also
+	                          the live flags (FlagService): `raids` is the master switch; "Async" and revenge also
 	                          need `asyncRaids`; unknown kinds are refused. The only code here that
 	                          reads a flag (a Lune test guards this). Studio only: the ServerStorage
 	                          attribute StudioAsyncRaids = true counts asyncRaids as on (never read
@@ -150,14 +150,14 @@
 	Glow, Live or Async, logs a DenGlow "DenRaided" economy sink with the defender here (P2.9b); an
 	Async debit also logs raided_offline (on the defender when they are here, else on the raider);
 	any debit that moved something calls
-	NotificationService.onLoss({ defenderUserId, raidId, raiderName, kind, critterName }) when that
+	NotificationService.onLoss({ defenderUserId, raiderUserId, raidId, raiderName, kind, critterName }) when that
 	service exists and has onLoss (PR #118; looked up by name, so this works without it).
 	raiderName is the raider's DisplayName if they are here, else their Roblox username; critterName
 	is the catalog name. Once saved Committed, a raider here gets a Glow "RaidLoot" economy source.
 	Escrow.luau and every step's behavior are unchanged.
 
-	TODO (when rebirth is wired; D-026): applyRebirth must skip or refuse critters that are
-	locked (carried, or in an open escrow).
+	Rebirth (D-026): Economy.applyRebirth takes an isLocked callback and refuses while any critter
+	is locked (carried, or in an open escrow). IncomeService.rebirth passes RaidService's lock (F25).
 ]]
 
 local DataStoreService = game:GetService("DataStoreService")
@@ -172,6 +172,7 @@ local CritterCatalog = require(ReplicatedStorage.Shared.CritterCatalog)
 local Escrow = require(ReplicatedStorage.Shared.Escrow)
 local Types = require(ReplicatedStorage.Shared.Types)
 local AnalyticsService = require(script.Parent.AnalyticsService)
+local StudioFlags = require(script.Parent.Parent.StudioFlags)
 local DataService = require(script.Parent.DataService)
 local IncomeService = require(script.Parent.IncomeService) :: any
 
@@ -194,10 +195,10 @@ local RETRY_MAX_SECONDS = 30 * 60
 local CLOSE_WAIT_SECONDS = 25
 local MAX_CRITTER_UID_LENGTH = 64
 local DEBIT_TOPIC = "EscrowDebit" -- DataService message { raidId }: an async debit for a profile held there
+local CREDIT_TOPIC = "EscrowCredit" -- DataService message { raidId }: a record is Debited, credit the raider held there
 -- The words in a drive's error that mean a step refused a second copy, or two loots met.
 local ALARM_SIGNS = { "duplicate", "conflicting loot", "already used for a" }
 -- Studio only (ServerStorage attributes, read only when RunService:IsStudio()).
-local STUDIO_ASYNC = "StudioAsyncRaids"
 local STUDIO_PAUSE = "StudioEscrowPause"
 local STUDIO_PAUSE_SECONDS = 120
 
@@ -458,17 +459,19 @@ local function announceDebit(record: EscrowRecord)
 	local moved = record.critter ~= nil or record.glow > 0
 	local defender = Players:GetPlayerByUserId(record.defenderUserId)
 	-- DenRaided: the den Glow the debit took, Live or Async (P2.9b), on the defender when here. It
-	-- balances the raider's RaidLoot source (announceCredit) for the same record.glow.
+	-- balances the raider's RaidLoot source (announceCredit) for the same record.glow. An offline
+	-- defender gets none: their stored Glow is in a profile no server here holds, and logging it on
+	-- the raider would report the raider's balance as the defender's (documented gap, review 14).
 	local profile = DataService.getProfile(record.defenderUserId)
 	if defender and profile and record.glow > 0 then
 		AnalyticsService.economy(defender, "DenRaided", record.glow, math.max(0, math.floor(profile.stored)))
 	end
 	if Escrow.kindOf(record) == "Async" then
-		-- raided_offline: Roblox analytics need a Player in this server, so a debit written to a
+		-- raided_offline (only a debit that took something: an empty one on a shielded den is no raid): Roblox analytics need a Player in this server, so a debit written to a
 		-- profile no server holds is logged on the raider (whose server delivered it).
 		local raider = Players:GetPlayerByUserId(record.raiderUserId)
 		local on = defender or raider
-		if on then
+		if on and moved then
 			AnalyticsService.track(on, "raided_offline", {
 				tierLost = tierOf(record.critter),
 				glowLost = record.glow,
@@ -489,6 +492,7 @@ local function announceDebit(record: EscrowRecord)
 	local species = if record.critter then CritterCatalog.get(record.critter.speciesId) else nil
 	service.onLoss({
 		defenderUserId = record.defenderUserId,
+		raiderUserId = record.raiderUserId,
 		raidId = record.raidId,
 		raiderName = name,
 		kind = if record.critter then "Critter" else "Glow",
@@ -523,6 +527,22 @@ local function announce(record: EscrowRecord, before: string?)
 	end)
 end
 
+-- A record was saved Debited by this server and the raider is not loaded here: wake the raider's
+-- server (a message to their profile), which would otherwise wait for a rejoin or a long backoff.
+-- Only a wake-up (the record decides); a failure is a warning, the raider's next load recovers it.
+local function wakeRaider(record: EscrowRecord)
+	local raiderId = record.raiderUserId
+	if isHere(raiderId) or raiderId <= 0 then
+		return
+	end
+	task.spawn(function()
+		local ok, sent, why = pcall(DataService.sendMessage, raiderId, CREDIT_TOPIC, { raidId = record.raidId })
+		if not ok or sent ~= true then
+			warn(`[EscrowService] credit wake-up for {record.raidId} to {raiderId} not confirmed: {why or sent}`)
+		end
+	end)
+end
+
 -- What one drive saw: `record`, a copy of the record as last read or confirmed written (so a
 -- drive that errors part-way still knows which party it needs next), and `touched`, the parties
 -- loaded here whose live profile it changed (refreshed after a late drive, D-026).
@@ -541,6 +561,9 @@ local function storeFor(raidId: string, last: Seen): Escrow.Store
 			saveRecord(record)
 			last.record = table.clone(record)
 			announce(record, before) -- deferred: analytics and the loss notification (P2.9)
+			if record.state == "Debited" then
+				wakeRaider(record)
+			end
 		end,
 		loadProfile = function(userId: number): PlayerProfile
 			local profile = DataService.getProfile(userId)
@@ -609,6 +632,22 @@ local function storeFor(raidId: string, last: Seen): Escrow.Store
 				error(`void not proven: {why}`, 0)
 			end
 		end,
+		-- Live records: the debit entry a defender's SAVED profile holds while no server holds it,
+		-- read with no write and no lock (DataService.readSaved: ignores ActiveSession). Held, missing or no
+		-- entry: nil, which proves nothing, so the record is left as it is.
+		readAbsentDebit = function(record: EscrowRecord): AppliedTransfer?
+			assert(record.raidId == raidId, "escrow store used for another raid")
+			-- readSaved ignores ActiveSession: a dead server's lock cannot strand this read (review 07).
+			local outcome, result = DataService.readSaved(record.defenderUserId, function(data: any)
+				local applied = if type(data) == "table" then data.appliedTransfers else nil
+				local entry = if type(applied) == "table" then applied[raidId] else nil
+				return if entry then deepCopy(entry) else nil
+			end)
+			if outcome == "done" then
+				return result
+			end
+			return nil
+		end,
 		-- Async only: the debit for a defender not loaded here. One atomic write to their saved
 		-- profile while no server holds it (debitDefender is idempotent, so a repeat writes
 		-- nothing and returns the saved entry); held by a server: a message it delivers.
@@ -633,12 +672,13 @@ local function storeFor(raidId: string, last: Seen): Escrow.Store
 	}
 end
 
--- The party a record needs next: Pending settles where the defender is loaded (an Async one
--- also from the raider's server, which delivers the debit and waits for it), Debited where the
+-- The party a record needs next: Pending settles where the defender is loaded (with the defender
+-- absent, from the raider's server: an Async one delivers the debit, a Live one reads a debit the
+-- defender's save already holds), Debited where the
 -- raider is. With no record seen, `from` (whose index led here).
 local function needFor(record: EscrowRecord?, from: number): number
 	if record and record.state == "Pending" then
-		if Escrow.kindOf(record) == "Async" and not isHere(record.defenderUserId) then
+		if not isHere(record.defenderUserId) then
 			return record.raiderUserId
 		end
 		return record.defenderUserId
@@ -811,6 +851,19 @@ local function sweep()
 		end
 		driveLocked(raidId, entry.from)
 	end
+	-- parked entries for raids whose parties both left are never read again (review 07 nit 6).
+	-- Dropping one only means the next rescan drives that raid once under its own backoff.
+	local stale: { string } = {}
+	for raidId, party in parked do
+		if not isHere(party) and not retry[raidId] then
+			table.insert(stale, raidId)
+		end
+	end
+	if #stale > 200 then
+		for _, raidId in stale do
+			parked[raidId] = nil -- only the counted entries; the others stay parked
+		end
+	end
 	if clock >= nextRescanAt then
 		nextRescanAt = clock + RESCAN_SECONDS
 		for _, player in Players:GetPlayers() do
@@ -830,12 +883,8 @@ end
 
 -- The ONLY code in this service that reads a kill switch. Recovery never calls it.
 function EscrowService.canStartTransfer(kind: TransferKind, isRevenge: boolean?): (boolean, string?)
-	local switches: Escrow.KillSwitches = Config.Flags
-	if RunService:IsStudio() and ServerStorage:GetAttribute(STUDIO_ASYNC) == true then
-		-- Studio playtests only: asyncRaids counts as on; the master switch still applies.
-		switches = { raids = Config.Flags.raids, asyncRaids = true }
-	end
-	return Escrow.canStartTransfer(switches, kind, isRevenge)
+	-- StudioFlags applies the Studio-only asyncRaids override; the master switch still applies.
+	return Escrow.canStartTransfer(StudioFlags.killSwitches(), kind, isRevenge)
 end
 
 local function startOrResume(
@@ -1086,6 +1135,49 @@ function EscrowService.transferAsync(
 	return status, reason
 end
 
+-- Is this revenge token tied up in an escape that has not settled? Reads the raider's Open_ index
+-- (shared by every server) and the stored record of each Raider entry (Escrow.revengeTokenOpen).
+-- Yields. Errors when storage cannot be read: the caller fails closed.
+function EscrowService.revengeTokenOpen(raiderUserId: number, tokenId: string): boolean
+	local index: EscrowOpenIndex? = read(indexKey(raiderUserId))
+	local records: { [string]: EscrowRecord } = {}
+	if type(index) == "table" then
+		for raidId, entry in index do
+			if entry.role == "Raider" then
+				local record: EscrowRecord? = read(recordKey(raidId))
+				if record ~= nil then
+					records[raidId] = record
+				end
+			end
+		end
+	end
+	return Escrow.revengeTokenOpen(index, records, tokenId, os.time(), INDEX_STALE_SECONDS)
+end
+
+-- Does this player still owe an escrow step, on any server? Reads their shared Open_ index and the
+-- record of each entry (Escrow.rebirthBlockers: only a step this player still has pending counts, so
+-- a raid stuck on the other party never blocks them for good; ignored entries are warned by raidId).
+-- Yields. Errors when storage cannot be read: the caller fails closed. Rebirth (D-026) asks this
+-- through IncomeService.setRebirthGate.
+function EscrowService.hasOpenEscrow(userId: number): boolean
+	local index: EscrowOpenIndex? = read(indexKey(userId))
+	if type(index) ~= "table" then
+		return false
+	end
+	local records: { [string]: EscrowRecord } = {}
+	for raidId in index do
+		local record: EscrowRecord? = read(recordKey(raidId))
+		if record ~= nil then
+			records[raidId] = record
+		end
+	end
+	local blocking, ignored = Escrow.rebirthBlockers(index, records, os.time(), INDEX_STALE_SECONDS)
+	for _, raidId in ignored do
+		warn(`[EscrowService] rebirth gate: open entry {raidId} for {userId} is not this player's step; ignored`)
+	end
+	return #blocking > 0
+end
+
 -- Studio only: the stored record for a raid, read-only (playtest checks).
 function EscrowService.studioRecord(raidId: string): EscrowRecord?
 	if not RunService:IsStudio() then
@@ -1117,6 +1209,7 @@ local function openEscrowFor(userId: number): string?
 end
 
 function EscrowService.start()
+	IncomeService.setRebirthGate(EscrowService.hasOpenEscrow)
 	-- Recovery is never behind a flag (docs/contracts.md: Kill switches).
 	DataService.onProfileLoaded(function(player: Player)
 		recoverUser(player.UserId)
@@ -1133,6 +1226,18 @@ function EscrowService.start()
 			warn(`[EscrowService] ignoring a malformed debit message for {userId}`)
 			return
 		end
+		task.spawn(driveLocked, raidId, userId)
+	end)
+	-- A record was saved Debited by another server: credit the raider loaded here. Only a wake-up,
+	-- safe to receive twice: it clears this server's parked/retry state for the raid and drives it.
+	DataService.onMessage(CREDIT_TOPIC, function(userId: number, data: any)
+		local raidId = if type(data) == "table" then data.raidId else nil
+		if type(raidId) ~= "string" or #raidId == 0 or #raidId > MAX_RAID_ID_LENGTH then
+			warn(`[EscrowService] ignoring a malformed credit message for {userId}`)
+			return
+		end
+		parked[raidId] = nil
+		retry[raidId] = nil
 		task.spawn(driveLocked, raidId, userId)
 	end)
 	DataService.guardTestRelease(openEscrowFor)

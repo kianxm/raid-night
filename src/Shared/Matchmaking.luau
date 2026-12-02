@@ -33,7 +33,9 @@ type RevengeToken = Types.RevengeToken
 export type Target = { userId: number, isRevenge: boolean, revengeRaidId: string?, power: number? }
 
 -- [MemoryStore, not persisted] A raid lock on one defender. `released` marks a lock given back.
-export type RaidLock = { raiderUserId: number, raidId: string, released: boolean? }
+-- shieldUntil: the defender's async-escape shield (unix seconds), kept here so every server's
+-- StartRaid sees it (review 08). Survives release and is carried by a revenge raid's lock.
+export type RaidLock = { raiderUserId: number, raidId: string, released: boolean?, shieldUntil: number? }
 
 -- [MemoryStore, not persisted] Which server a player is in. `at` is the writer's os.time().
 export type Presence = { jobId: string, placeId: number, at: number }
@@ -234,6 +236,20 @@ function Matchmaking.snapshotBlocks(snapshot: DenSnapshot, userId: number): bool
 	return snapshot.blockedUserIds ~= nil and table.find(snapshot.blockedUserIds, userId) ~= nil
 end
 
+-- The raider's own block list: the session report when there is one (even empty), else the last
+-- snapshot's list (`false` = none saved, or no list field: blocks nobody). nil when the snapshot
+-- could not be read (nil): callers fail closed.
+function Matchmaking.ownBlockList(session: { number }?, snapshot: (DenSnapshot | false)?): { number }?
+	if session ~= nil then
+		return session
+	elseif snapshot == nil then
+		return nil
+	elseif snapshot == false then
+		return {}
+	end
+	return snapshot.blockedUserIds or {}
+end
+
 local function isWhole(value: any): boolean
 	return type(value) == "number" and value == value and math.abs(value) < 2 ^ 53 and value % 1 == 0
 end
@@ -362,22 +378,67 @@ function Matchmaking.selectTargets(
 end
 
 -- Raid locks: what UpdateAsync writes. `current` is the stored value (untrusted shape).
--- Acquire: free (nothing, or released) or already ours for this raid -> our lock; else nil (refuse).
-function Matchmaking.lockAfterAcquire(current: any, raiderUserId: number, raidId: string): RaidLock?
+local function lockShield(current: any): number?
+	local shield = if type(current) == "table" then current.shieldUntil else nil
+	return if type(shield) == "number" and shield == shield then shield else nil
+end
+
+--[[
+	Acquire: free (nothing, or released) or already ours for this raid -> our lock, carrying any
+	shield; else nil with the reason. "Locked": another raid holds it (or the value is unreadable:
+	fail closed). "Shielded": free, but the defender's shield (kept in the lock value when the last
+	raid released) has not ended and this is not a revenge raid. `now` nil skips the shield test.
+]]
+function Matchmaking.lockCheck(
+	current: any,
+	raiderUserId: number,
+	raidId: string,
+	isRevenge: boolean?,
+	now: number?
+): (RaidLock?, string?)
 	local free = current == nil or (type(current) == "table" and current.released == true)
 	local ours = type(current) == "table" and current.raiderUserId == raiderUserId and current.raidId == raidId
-	if free or ours then
-		return { raiderUserId = raiderUserId, raidId = raidId }
+	if not (free or ours) then
+		return nil, "Locked"
+	end
+	local shield = lockShield(current)
+	if free and not isRevenge and now ~= nil and shield ~= nil and now < shield then
+		return nil, "Shielded"
+	end
+	return { raiderUserId = raiderUserId, raidId = raidId, shieldUntil = shield }, nil
+end
+
+function Matchmaking.lockAfterAcquire(current: any, raiderUserId: number, raidId: string): RaidLock?
+	return (Matchmaking.lockCheck(current, raiderUserId, raidId, nil, nil))
+end
+
+--[[
+	Release: only the lock this raid holds becomes `released`; anyone else's stays (nil = no write).
+	`shieldUntil` (an async escape's new shield) is merged into the value, never lowering the old one.
+]]
+function Matchmaking.lockAfterRelease(current: any, raidId: string, shieldUntil: number?): RaidLock?
+	if type(current) == "table" and current.raidId == raidId and current.released ~= true then
+		local shield = lockShield(current)
+		if type(shieldUntil) == "number" and shieldUntil == shieldUntil and (shield == nil or shieldUntil > shield) then
+			shield = shieldUntil
+		end
+		return { raiderUserId = current.raiderUserId, raidId = raidId, released = true, shieldUntil = shield }
 	end
 	return nil
 end
 
--- Release: only the lock this raid holds becomes `released`; anyone else's stays (nil = no write).
-function Matchmaking.lockAfterRelease(current: any, raidId: string): RaidLock?
-	if type(current) == "table" and current.raidId == raidId and current.released ~= true then
-		return { raiderUserId = current.raiderUserId, raidId = raidId, released = true }
+-- How long a released lock value must live: the shield's remaining time, at least `minimum`.
+function Matchmaking.releaseTtl(shieldUntil: number?, now: number, minimum: number): number
+	if type(shieldUntil) == "number" and shieldUntil == shieldUntil then
+		return math.max(minimum, math.ceil(shieldUntil - now))
 	end
-	return nil
+	return minimum
+end
+
+-- Is `targetPower` in a band the raider's power window reads? The portal list's filter, which
+-- StartRaid re-checks (RaidRules.canStartAsync, not for revenge).
+function Matchmaking.inBand(raiderPower: number, targetPower: number): boolean
+	return table.find(Matchmaking.bandsToRead(raiderPower), Matchmaking.powerBand(targetPower)) ~= nil
 end
 
 -- Live revenge (P1.9) --------------------------------------------------------------------------
@@ -388,10 +449,16 @@ Matchmaking.presenceTtlSeconds = math.floor(Config.Matchmaking.presenceRefreshSe
 -- Studs in front of a den's street edge where a live revenge raider lands.
 Matchmaking.revengeLandingMargin = 6
 
+-- The block set a live revenge check passes to liveRevengeToken. Only the revenger's own list
+-- counts: the target (the original raider) blocking the revenger never cancels a revenge.
+function Matchmaking.revengeBlockSet(target: number, revengerBlocksTarget: boolean): { [number]: boolean }
+	return if revengerBlocksTarget then { [target] = true } else {}
+end
+
 --[[
 	Does `profile` still hold the right to a live revenge with token `raidId` (untrusted)? Returns
 	the token, or nil and a reason: "Invalid" (not a raid id), "NoToken" (none, or already spent),
-	"Expired", "Unavailable" (blocked either way; the reason never says who blocked whom) or
+	"Expired", "Unavailable" (the revenger blocked the target; the target blocking the revenger never counts) or
 	"PairLimit" (the live pair limit is reached, so no steal could land). Reads only; never spends.
 ]]
 function Matchmaking.liveRevengeToken(

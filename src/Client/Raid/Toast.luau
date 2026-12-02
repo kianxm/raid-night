@@ -1,14 +1,18 @@
 --!strict
 --[[
 	Toast (owner: ui agent): one short message for the raid screens (refusals, revenge status).
-	Its own ScreenGui above the other raid screens, top-center. Display only.
+	Its own ScreenGui above the other raid screens, top-center. Display only. While a panel is open
+	it sits at the bottom centre instead, so it never covers a panel's title ribbon (fixlist 54).
+	A long message gets a wider, two-line toast.
 ]]
 
 local Players = game:GetService("Players")
 
 local Ui = require(script.Parent:WaitForChild("Ui"))
+local PadNav = require(script.Parent.Parent:WaitForChild("Ui"):WaitForChild("PadNav"))
 
 local SECONDS = 4
+local LONG = 34 -- characters: past this the toast is wider and two lines tall
 
 local Toast = {}
 
@@ -27,7 +31,7 @@ local function build()
 	holder, text = frame, label
 end
 
-function Toast.show(message: string)
+function Toast.show(message: string, seconds: number?)
 	if not holder then
 		build()
 	end
@@ -35,8 +39,17 @@ function Toast.show(message: string)
 	token += 1
 	local mine = token
 	label.Text = message
+	local long = #message > LONG
+	frame.Size = if long then UDim2.fromOffset(380, 62) else UDim2.fromOffset(300, 44)
+	if PadNav.anyOpen() then
+		frame.AnchorPoint = Vector2.new(0.5, 1)
+		frame.Position = UDim2.new(0.5, 0, 1, -4)
+	else
+		frame.AnchorPoint = Vector2.new(0.5, 0)
+		frame.Position = UDim2.new(0.5, 0, 0, 10)
+	end
 	frame.Visible = true
-	task.delay(SECONDS, function()
+	task.delay(seconds or SECONDS, function()
 		if mine == token then
 			frame.Visible = false
 		end

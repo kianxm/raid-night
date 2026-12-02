@@ -6,6 +6,7 @@ local RaidRules = require("../../src/Shared/RaidRules")
 local Matchmaking = require("../../src/Shared/Matchmaking")
 local Profile = require("../../src/Shared/Profile")
 local Config = require("../../src/Shared/Config")
+local Escrow = require("../../src/Shared/Escrow")
 local Types = require("../../src/Shared/Types")
 
 local NOW = 1_800_000_000
@@ -34,6 +35,7 @@ local function start(raider: Types.PlayerProfile, snapshot: Types.DenSnapshot?, 
 		snapshot = snapshot,
 		raiderBlocked = nil,
 		defenderOnline = false,
+		inBand = true,
 		defenderLossesToday = 0,
 		revengeRaidId = nil,
 		now = NOW,
@@ -72,11 +74,32 @@ tests["start refusals, in order"] = function()
 	)
 end
 
+tests["a den outside the raider's power bands is refused; revenge is exempt"] = function()
+	local raider, _, snapshot = setup()
+	expect.eq(select(2, start(raider, snapshot, { inBand = false })), Reason.OutOfBand)
+	raider.revengeTokens.r = { raidId = "r", targetUserId = 2, expiresAt = NOW + 60, shieldBypassUsed = false }
+	local ok, reason = start(raider, snapshot, { inBand = false, revengeRaidId = "r" })
+	expect.truthy(ok, `revenge refused for power: {reason}`)
+	-- The band test itself is the portal list's (Matchmaking.bandsToRead).
+	expect.truthy(Matchmaking.inBand(100, 100), "same power")
+	expect.falsy(Matchmaking.inBand(10, 100000), "a tiny den cannot reach a giant")
+	expect.falsy(Matchmaking.inBand(100000, 10), "nor the other way")
+end
+
 tests["blocks refuse both ways, whatever the target list said"] = function()
 	local raider, _, snapshot = setup()
 	expect.eq(select(2, start(raider, snapshot, { raiderBlocked = { 2 } })), Reason.Blocked, "raider blocked them")
 	snapshot.blockedUserIds = { 1 }
 	expect.eq(select(2, start(raider, snapshot)), Reason.Blocked, "they blocked the raider")
+end
+
+tests["an unknown own list refuses as Blocked, after the public checks"] = function()
+	local raider, _, snapshot = setup()
+	snapshot.shieldUntil = NOW + 3600
+	expect.eq(select(2, start(raider, snapshot, { raiderBlocked = { 2 } })), Reason.Shielded, "ordering kept")
+	snapshot.shieldUntil = 0
+	expect.eq(select(2, start(raider, snapshot, { raiderBlocked = { 2 } })), Reason.Blocked, "open target")
+	expect.eq(RaidRules.publicRefusal(Reason.Blocked), "Unavailable")
 end
 
 tests["a revenge id must be the raider's own open token against this target"] = function()
@@ -92,6 +115,72 @@ tests["a revenge id must be the raider's own open token against this target"] = 
 	local ok, reason, token = start(raider, snapshot, { revengeRaidId = "r" })
 	expect.truthy(ok, `refused: {reason}`)
 	expect.eq((token :: any).raidId, "r")
+end
+
+tests["async revenge ignores the target's block list but honours the revenger's own"] = function()
+	local raider, _, snapshot = setup()
+	raider.revengeTokens.r = { raidId = "r", targetUserId = 2, expiresAt = NOW + 60, shieldBypassUsed = false }
+	snapshot.blockedUserIds = { 1 } -- the original raider blocked their victim
+	local ok, reason = start(raider, snapshot, { revengeRaidId = "r" })
+	expect.truthy(ok, `revenge cancelled by the target's block list: {reason}`)
+	expect.eq(select(2, start(raider, snapshot)), Reason.Blocked, "a normal raid still honours it")
+	expect.eq(
+		select(2, start(raider, snapshot, { revengeRaidId = "r", raiderBlocked = { 2 } })),
+		Reason.Blocked,
+		"the revenger's own list still refuses a revenge"
+	)
+	snapshot.blockedUserIds = {}
+	expect.eq(select(2, start(raider, snapshot, { raiderBlocked = { 2 } })), Reason.Blocked, "normal, own list")
+	raider.revengeTokens.r = nil -- spent
+	snapshot.blockedUserIds = { 1 }
+	expect.eq(select(2, start(raider, snapshot, { revengeRaidId = "r" })), Reason.RevengeExpired, "spent token")
+end
+
+tests["an InFlight revenge escape cannot be followed by a second raid on the same token"] = function()
+	local raider, _, snapshot = setup()
+	snapshot.shieldUntil = NOW + 3600
+	raider.revengeTokens.r = { raidId = "r", targetUserId = 2, expiresAt = NOW + 600, shieldBypassUsed = false }
+	expect.truthy(start(raider, snapshot, { revengeRaidId = "r" }), "the first revenge starts")
+	-- R1 escaped and came back InFlight: its record is open in the raider's Open_ index, the token stays.
+	local index: Types.EscrowOpenIndex = { r1 = { role = "Raider", createdAt = NOW } }
+	local record = { raidId = "r1", revengeRaidId = "r", state = "Debited" } :: any
+	local open = Escrow.revengeTokenOpen(index, { r1 = record }, "r", NOW + 400, 900)
+	expect.truthy(open, "the open record names the token")
+	local ok, reason = start(raider, snapshot, { revengeRaidId = "r", revengeSettling = open })
+	expect.falsy(ok)
+	expect.eq(reason, Reason.RevengeBusy, "second raid refused: busy, not expired")
+	expect.eq(RaidRules.publicRefusal(reason), "Busy", "publicly Busy, never RevengeExpired")
+	-- Longer than the 360 s lock TTL, and after a crash: the index still holds it.
+	expect.truthy(Escrow.revengeTokenOpen(index, { r1 = record }, "r", NOW + 5000, 900), "survives a long recovery")
+	-- Other tokens, defender entries and terminal records do not block.
+	expect.falsy(Escrow.revengeTokenOpen(index, { r1 = record }, "other", NOW, 900), "another token")
+	expect.falsy(
+		Escrow.revengeTokenOpen({ r1 = { role = "Defender", createdAt = NOW } }, { r1 = record }, "r", NOW, 900)
+	)
+	record.state = "Committed"
+	expect.falsy(Escrow.revengeTokenOpen(index, { r1 = record }, "r", NOW, 900), "settled")
+	-- An entry whose record is not readable yet may be mid-create: closed while young, free once stale.
+	expect.truthy(Escrow.revengeTokenOpen(index, {}, "r", NOW + 10, 900), "young record-less entry")
+	expect.falsy(Escrow.revengeTokenOpen(index, {}, "r", NOW + 901, 900), "stale record-less entry")
+	expect.truthy(start(raider, snapshot, { revengeRaidId = "r", revengeSettling = false }), "free again")
+end
+
+tests["a lock refusal is public and comes before the private checks"] = function()
+	local raider, _, snapshot = setup()
+	snapshot.blockedUserIds = { 1 }
+	expect.eq(select(2, start(raider, snapshot, { lockRefusal = "Locked" })), Reason.Locked)
+	expect.eq(select(2, start(raider, snapshot, { lockRefusal = "Locked", defenderOnline = true })), Reason.Locked)
+	snapshot.blockedUserIds = {}
+	expect.eq(select(2, start(raider, snapshot, { lockRefusal = "Locked" })), Reason.Locked, "unblocked: same answer")
+	expect.eq(select(2, start(raider, snapshot, { defenderOnline = true })), Reason.DefenderOnline)
+	raider.revengeTokens.r = { raidId = "r", targetUserId = 2, expiresAt = NOW + 60, shieldBypassUsed = false }
+	expect.eq(
+		select(2, start(raider, snapshot, { lockRefusal = "Locked", revengeRaidId = "x" })),
+		Reason.RevengeExpired,
+		"RevengeExpired stays first"
+	)
+	raider.pairRaidsToday = { ["2"] = Config.Limits.maxRaidsPerPairPerDay }
+	expect.eq(select(2, start(raider, snapshot, { lockRefusal = "Locked" })), Reason.PairLimit, "PairLimit stays first")
 end
 
 tests["a den with nothing on its pads cannot be raided"] = function()
@@ -314,6 +403,79 @@ tests["replayEndEvent: escape, timeout and tag close the track; other ends leave
 	for _, reason in { "Retreat", "Left", "Error", "" } do
 		expect.eq(RaidRules.replayEndEvent(reason), nil, reason)
 	end
+end
+
+tests["StartRaid refusals reach the client as public codes only"] = function()
+	expect.eq(RaidRules.publicRefusal(Reason.Shielded), "Shielded")
+	expect.eq(RaidRules.publicRefusal(Reason.NewPlayerProtection), "Shielded")
+	expect.eq(RaidRules.publicRefusal(Reason.DefenderLossCap), "Shielded")
+	expect.eq(RaidRules.publicRefusal(Reason.OutOfBand), "OutOfBand")
+	expect.eq(RaidRules.publicRefusal("Locked"), "Locked")
+	expect.eq(RaidRules.publicRefusal(Reason.PairLimit), "PairLimit")
+	expect.eq(RaidRules.publicRefusal(Reason.RevengeExpired), "RevengeExpired")
+	expect.eq(RaidRules.publicRefusal(Reason.Blocked), "Unavailable", "never leaks a block")
+	expect.eq(RaidRules.publicRefusal(Reason.DefenderOnline), "Unavailable")
+	expect.eq(RaidRules.publicRefusal("PresenceUnknown"), "Unavailable")
+	expect.eq(RaidRules.publicRefusal(nil), "Unavailable")
+end
+
+tests["private refusals come last: a blocked or online target gets the same public reason as an open one"] = function()
+	local raider, _, snapshot = setup()
+	local shielded = Config.Limits.maxLossesPerDay
+	for _, over in
+		{
+			{ inBand = false },
+			{ defenderLossesToday = shielded },
+		}
+	do
+		local _, plain = start(raider, snapshot, over)
+		local _, online = start(
+			raider,
+			snapshot,
+			{ inBand = over.inBand, defenderLossesToday = over.defenderLossesToday, defenderOnline = true }
+		)
+		local _, blocked = start(
+			raider,
+			snapshot,
+			{ inBand = over.inBand, defenderLossesToday = over.defenderLossesToday, raiderBlocked = { 2 } }
+		)
+		expect.truthy(plain ~= nil and plain ~= Reason.Blocked and plain ~= Reason.DefenderOnline)
+		expect.eq(online, plain, "online target")
+		expect.eq(blocked, plain, "blocked target")
+		expect.eq(RaidRules.publicRefusal(online), RaidRules.publicRefusal(plain))
+	end
+	expect.eq(
+		select(2, start(raider, snapshot, { defenderOnline = true })),
+		Reason.DefenderOnline,
+		"otherwise still named"
+	)
+end
+
+tests["the rebirth gate blocks only on a step this player still owes"] = function()
+	local function rec(state: string): any
+		return { raidId = "r", state = state }
+	end
+	local def: Types.EscrowOpenIndex = { r = { role = "Defender", createdAt = NOW } }
+	local rai: Types.EscrowOpenIndex = { r = { role = "Raider", createdAt = NOW } }
+	local function blocks(index: Types.EscrowOpenIndex, records: any, now: number): boolean
+		local blocking = Escrow.rebirthBlockers(index, records, now, 900)
+		return #blocking > 0
+	end
+	expect.truthy(blocks(def, { r = rec("Pending") }, NOW), "defender, Pending: their debit is owed")
+	expect.falsy(blocks(def, { r = rec("Debited") }, NOW), "defender, Debited: waiting on the raider only")
+	expect.truthy(blocks(rai, { r = rec("Debited") }, NOW), "raider, Debited: their credit is owed")
+	expect.falsy(blocks(rai, { r = rec("Pending") }, NOW), "raider, Pending: the debit is the defender's")
+	expect.falsy(blocks(def, { r = rec("Committed") }, NOW), "terminal")
+	expect.falsy(blocks(def, { r = rec("Voided") }, NOW), "terminal")
+	expect.truthy(blocks(def, {}, NOW + 100), "no record yet, young entry: may be mid-create")
+	expect.falsy(blocks(def, {}, NOW + 5000), "no record, stale entry")
+	local odd: any = { r = { role = "Observer", createdAt = NOW } }
+	expect.truthy(blocks(odd, { r = rec("Pending") }, NOW), "unknown role with an open record blocks")
+	expect.falsy(blocks(odd, { r = rec("Committed") }, NOW), "unknown role, settled record: ignored")
+	local blocking, ignored = Escrow.rebirthBlockers(rai, { r = rec("Pending") }, NOW, 900)
+	expect.eq(#blocking, 0)
+	expect.eq(ignored[1], "r", "an ignored entry is named for the warn log")
+	expect.eq(#Escrow.rebirthBlockers(nil, {}, NOW, 900), 0, "no index")
 end
 
 return tests

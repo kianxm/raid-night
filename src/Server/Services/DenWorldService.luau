@@ -39,12 +39,14 @@
 	the next owner gets an empty den.
 ]]
 
+local CollectionService = game:GetService("CollectionService")
 local Players = game:GetService("Players")
 local Lighting = game:GetService("Lighting")
 local ReplicatedStorage = game:GetService("ReplicatedStorage")
 local RunService = game:GetService("RunService")
 
 local Shared = ReplicatedStorage:WaitForChild("Shared")
+local Config = require(Shared:WaitForChild("Config")) :: any
 local Plots = require(Shared:WaitForChild("Plots")) :: any
 local WorldKit = require(Shared:WaitForChild("WorldKit")) :: any
 local Kit = require(script.Parent.Parent:WaitForChild("Raid"):WaitForChild("Kit")) :: any
@@ -91,6 +93,7 @@ local state = Plots.new()
 local dens: { Den } = {}
 local assigned: { Callback } = {}
 local released: { Callback } = {}
+local placed: { (Player) -> () } = {} -- a new character was put at the den spawn (called at once)
 local started = false
 
 local DenWorldService = {}
@@ -126,14 +129,15 @@ end
 
 local function setLighting()
 	Lighting.ClockTime = 0
-	Lighting.Brightness = 1.5
-	Lighting.Ambient = Color3.fromRGB(45, 50, 80)
-	Lighting.OutdoorAmbient = Color3.fromRGB(80, 90, 135)
-	Lighting.EnvironmentDiffuseScale = 0.3
+	Lighting.Brightness = 2.5
+	Lighting.ExposureCompensation = 0.3
+	Lighting.Ambient = Color3.fromRGB(95, 105, 155)
+	Lighting.OutdoorAmbient = Color3.fromRGB(125, 140, 195)
+	Lighting.EnvironmentDiffuseScale = 0.5
 	Lighting.EnvironmentSpecularScale = 0.3
-	Lighting.FogColor = Color3.fromRGB(40, 44, 92) -- blue-violet depth fog (style bible)
+	Lighting.FogColor = Color3.fromRGB(60, 66, 130) -- blue-violet depth fog (style bible)
 	Lighting.FogStart = 180
-	Lighting.FogEnd = 650
+	Lighting.FogEnd = 900
 end
 
 -- A lamp (kit piece lamp_post) named `name`: thin post, neon head and one warm PointLight;
@@ -216,7 +220,7 @@ local function buildDen(plot: number, parent: Instance): Den
 		Name = "Floor",
 		Size = Vector3.new(L.plotSize, FLOOR_H, L.plotSize),
 		CFrame = at(0, GROUND_TOP + FLOOR_H / 2, 0),
-		Color = INDIGO,
+		Color = Color3.fromRGB(54, 62, 106),
 	}))
 	Kit.dress(floor, "den_base")
 	model.PrimaryPart = floor
@@ -321,6 +325,49 @@ local function buildDen(plot: number, parent: Instance): Den
 	lamp("Lantern", props, at(L.lanternX, FLOOR_TOP, L.lanternZ), 7, 24)
 	props.Parent = model
 
+	-- The Shop stall (F18, D1): a landmark on the street frontage in view from the spawn. The
+	-- placeholder part is the gameplay object (it holds the prompt); the client opens the Shop
+	-- panel when ShopPrompt triggers. No server logic, no remote.
+	local stallPos = at(L.stallX, FLOOR_TOP + L.stallHeight / 2, L.stallZ).Position
+	local stall = flat(part(model, {
+		Name = "ShopStall",
+		Size = Vector3.new(L.stallSize, L.stallHeight, L.stallDepth),
+		CFrame = CFrame.lookAt(stallPos, stallPos - forward), -- front faces the den and the spawn
+		Color = Color3.fromRGB(47, 193, 82),
+	}))
+	stall:SetAttribute("ShopStall", true)
+	local stallGui = Instance.new("SurfaceGui")
+	stallGui.Face = Enum.NormalId.Front
+	stallGui.SizingMode = Enum.SurfaceGuiSizingMode.PixelsPerStud
+	stallGui.PixelsPerStud = 30
+	stallGui.LightInfluence = 0
+	stallGui.MaxDistance = 200
+	local stallLabel = Instance.new("TextLabel")
+	stallLabel.Size = UDim2.fromScale(1, 0.5)
+	stallLabel.Position = UDim2.fromScale(0, 0.1)
+	stallLabel.BackgroundTransparency = 1
+	stallLabel.TextScaled = true
+	stallLabel.Font = Enum.Font.GothamBold
+	stallLabel.TextColor3 = Color3.fromRGB(255, 255, 255)
+	stallLabel.Text = "SHOP"
+	stallLabel.Parent = stallGui
+	stallGui.Parent = stall
+	local shopPrompt = Instance.new("ProximityPrompt")
+	shopPrompt.Name = "ShopPrompt"
+	shopPrompt.ActionText = "Shop"
+	shopPrompt.ObjectText = "Shop"
+	shopPrompt.HoldDuration = 0
+	shopPrompt.MaxActivationDistance = 14
+	shopPrompt.RequiresLineOfSight = false
+	-- The prompt UI is drawn at its parent Attachment: put it at the counter front (street side, -Z
+	-- of the stall, which faces the den), chest height, so it is not hidden inside the stall art.
+	local promptPoint = Instance.new("Attachment")
+	promptPoint.Name = "ShopPromptPoint"
+	promptPoint.Position = Vector3.new(0, 0, -(L.stallDepth / 2 + 1.5))
+	promptPoint.Parent = stall
+	shopPrompt.Parent = promptPoint
+	Kit.dress(stall, "shop_stall")
+
 	local contents = Instance.new("Folder")
 	contents.Name = "Contents"
 	contents.Parent = model
@@ -392,6 +439,29 @@ local function buildWorld()
 	plazaSpawn.Color = Color3.fromRGB(120, 130, 200)
 	plazaSpawn.CastShadow = false
 	plazaSpawn.Parent = world
+
+	-- Night event wisp markers (F23): invisible, no collision, touch or query, tagged with each
+	-- event's spawnTag. Built here because this folder is rebuilt from code on every start.
+	local wispSpawns = Instance.new("Folder")
+	wispSpawns.Name = "WispSpawns"
+	local tags: { string } = {}
+	for _, event in (Config.Events :: any).list do
+		if type(event.wisps.spawnTag) == "string" and not table.find(tags, event.wisps.spawnTag) then
+			table.insert(tags, event.wisps.spawnTag)
+		end
+	end
+	for index, spot in Plots.wispSpots() do
+		local marker = ghost(part(wispSpawns, {
+			Name = `WispSpawn{index}`,
+			Size = Vector3.new(1, 1, 1),
+			CFrame = CFrame.new(spot.x, FLOOR_TOP + L.wispHoverHeight, spot.z),
+			Transparency = 1,
+		}))
+		for _, tag in tags do
+			CollectionService:AddTag(marker, tag)
+		end
+	end
+	wispSpawns.Parent = world
 
 	-- Warm lamp pools in the gaps between dens, on both sides of the street.
 	local street = Instance.new("Folder")
@@ -489,6 +559,12 @@ local function onCharacterAdded(player: Player, character: Model)
 	local plot = Plots.plotOf(state, player.UserId) -- re-read: the plot may have changed while waiting
 	if plot and player.Character == character then
 		character:PivotTo(dens[plot].spawn)
+		for _, fn in table.clone(placed) do
+			local ok, err = pcall(fn, player)
+			if not ok then
+				warn(`[DenWorld] character placed callback failed: {err}`)
+			end
+		end
 	end
 end
 
@@ -613,6 +689,11 @@ function DenWorldService.releaseStandIn(userId: number)
 	if plot then
 		freePlot(plot, nextUserId)
 	end
+end
+
+-- fn(player) runs right after a new character is placed at the den spawn, on the same thread.
+function DenWorldService.onCharacterPlaced(fn: (Player) -> ())
+	table.insert(placed, fn)
 end
 
 function DenWorldService.onPlotAssigned(fn: Callback): () -> ()

@@ -38,13 +38,6 @@ function HudMath.clock(seconds: number): string
 	return string.format("%d:%02d", m, s % 60)
 end
 
--- The rescue-egg rule, in one place so the "Free" label and the odds line cannot disagree.
--- Mirrors Economy.isRescueEgg from DenState: no critters and Glow (incl. predicted stored)
--- below the egg price. Display only; the server decides the real egg.
-function HudMath.isRescue(critterCount: number, glow: number, stored: number, price: number): boolean
-	return critterCount == 0 and math.floor(glow + stored) < price
-end
-
 -- Actions column fit (#54). The column is 3 buttons + the odds chip + 3 gaps, anchored above
 -- the jump button (`reserve` px kept clear at the bottom) and must stay below the top inset
 -- (`topMargin`). `height` is the usable ScreenGui height (CoreUISafeInsets already removes the
@@ -69,14 +62,16 @@ local COLUMN_LAYOUTS: { ColumnLayout } = {
 	{ name = "tight", button = 44, chip = 44, gap = 4, reserve = 100, compact = true, chipText = 11 },
 }
 
-function HudMath.columnHeight(layout: ColumnLayout): number
-	return layout.button * 3 + layout.chip + layout.gap * 3
+-- `buttons` is how many thumb buttons the column can hold (default 3; the phone column adds Steal).
+function HudMath.columnHeight(layout: ColumnLayout, buttons: number?): number
+	local n = buttons or 3
+	return layout.button * n + layout.chip + layout.gap * n
 end
 
 -- First layout whose column (plus reserve and top margin) fits `height`; else the compact floor.
-function HudMath.columnLayout(height: number): ColumnLayout
+function HudMath.columnLayout(height: number, buttons: number?): ColumnLayout
 	for _, layout in COLUMN_LAYOUTS do
-		if HudMath.columnHeight(layout) + layout.reserve + HudMath.COLUMN_TOP_MARGIN <= height then
+		if HudMath.columnHeight(layout, buttons) + layout.reserve + HudMath.COLUMN_TOP_MARGIN <= height then
 			return layout
 		end
 	end
@@ -94,8 +89,8 @@ function HudMath.chipRows(entries: { string }, perRow: number): string
 end
 
 -- Top edge of the column from the top of the usable area (negative = overflows).
-function HudMath.columnTop(height: number, layout: ColumnLayout): number
-	return height - layout.reserve - HudMath.columnHeight(layout)
+function HudMath.columnTop(height: number, layout: ColumnLayout, buttons: number?): number
+	return height - layout.reserve - HudMath.columnHeight(layout, buttons)
 end
 
 -- "Each" line for n equally likely species: the true value rounded to 2 decimals, never forced

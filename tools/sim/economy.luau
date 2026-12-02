@@ -3,7 +3,7 @@
 
 	    lune run tools/sim/economy.luau              -- every scenario, 60 players each
 	    lune run tools/sim/economy.luau 10           -- 10 players per scenario
-	    lune run tools/sim/economy.luau 40 proposed  -- one scenario
+	    lune run tools/sim/economy.luau 40 before-f17  -- one scenario
 
 	Seeded and deterministic: player i always uses seed i, so two runs print the same report.
 	It runs the REAL src/Shared modules (Economy, RaidRules, Escrow, Matchmaking, Profile,
@@ -45,14 +45,20 @@ local SIM = {
 	physicalPads = 30, -- design: pads 6 -> 30 (the Phase 0 world builds 6)
 }
 
--- Scenarios: Config overrides as "Section.key" = value. "Before" rows use the real Config.
-local PROPOSED = {
-	["Economy.upgradeCostBase"] = 500,
-	["Economy.eggPriceGrowth"] = 1.32,
-	["Economy.eggPriceBase"] = 150,
+-- Pace targets (test targets, not tuning): design/decisions/economy-pace.md. Median sim player.
+local TARGETS = {
+	level40Day = { min = 4.0, max = 6.0 },
+	rebirthDay = { min = 20, max = 27 },
+	rebirthShare = 0.9, -- at least this share of players eligible within SIM.maxDays
+	maxStuck = 0, -- players at max den level without a Legendary-or-better critter
 }
+
+-- Scenarios: Config overrides as "Section.key" = value. "Before" rows use the real Config.
+local BEFORE_F17 = { ["Economy.eggPriceBase"] = 150, ["Economy.eggPriceGrowth"] = 1.32 } -- pre-F17 egg prices
 local PHASE2 = { ["Economy.eggMaxTier"] = "Mythic" } -- D-003: Phase 2 raises the egg cap (live from P2.4)
 local PHASE1_CAP = { ["Economy.eggMaxTier"] = "Uncommon" } -- the Phase 0-1 cap, for before/after rows
+
+local EVENT_MIN_REBIRTH_DAY = 12 -- F23: a median earlier than this means the Mew is too cheap
 
 local function merge(...: { [string]: any }): { [string]: any }
 	local out = {}
@@ -67,12 +73,20 @@ end
 local SCENARIOS = {
 	{ name = "current", note = "Config as it is (eggMaxTier Mythic since P2.4)", overrides = {} },
 	{ name = "phase1-cap", note = "Config + eggMaxTier Uncommon (Phase 0-1, before P2.4)", overrides = PHASE1_CAP },
-	{ name = "phase2", note = "Config + eggMaxTier Mythic (D-003)", overrides = PHASE2 },
-	{ name = "proposed", note = "phase2 + proposed values", overrides = merge(PHASE2, PROPOSED) },
+	{ name = "phase2", note = "Config + eggMaxTier Mythic (D-003); same as current since P2.4", overrides = PHASE2 },
 	{
-		name = "proposed-p1",
-		note = "proposed values with the Phase 1 egg cap",
-		overrides = merge(PHASE1_CAP, PROPOSED),
+		-- F23 (design/GDD.md "Week-two update"): one Secret (the Midnight Mew) lands in Inventory at the
+		-- first session of day 9, then the sim's own arrange puts it in the vault. If the median first
+		-- rebirth day drops below EVENT_MIN_REBIRTH_DAY the report says LOWER THE EVENT SECRET GLOW/S.
+		name = "event-secret-day9",
+		note = "Config + one Secret (midnight_mew) granted at day 9 (the event shop's Mew)",
+		overrides = {},
+		grants = { { day = 9, speciesId = "midnight_mew" } },
+	},
+	{
+		name = "before-f17",
+		note = "Config + the pre-F17 egg prices (150, 1.32) (gear prices not simulated)",
+		overrides = merge(BEFORE_F17),
 	},
 }
 
@@ -178,6 +192,7 @@ local function simulatePlayer(M: { [string]: any }, seed: number): { [string]: a
 		raidedHits = 0,
 		lost = 0,
 		rebirthDay = nil :: number?,
+		rebirthPlayed = nil :: number?,
 		played = 0,
 	}
 
@@ -280,7 +295,9 @@ local function simulatePlayer(M: { [string]: any }, seed: number): { [string]: a
 		for _, c in p.critters do
 			if c.placement == "Pad" then
 				pad += 1
+				-- A Secret has no egg species: its mirror is a Mythic (the best an egg can hatch).
 				local species = Economy.rollSpecies(Catalog.get(c.speciesId).tier, rng.next())
+					or Economy.rollSpecies("Mythic", rng.next())
 				local id = uid("opp")
 				d.critters[id] = {
 					uid = id,
@@ -333,6 +350,7 @@ local function simulatePlayer(M: { [string]: any }, seed: number): { [string]: a
 			spend(now)
 			if Economy.canRebirth(p) then
 				out.rebirthDay = (now - SIM.start) / DAY
+				out.rebirthPlayed = out.played / HOUR
 				return
 			end
 			if raidsLeft > 0 and now + SIM.raidSeconds <= stop then
@@ -398,6 +416,24 @@ local function simulatePlayer(M: { [string]: any }, seed: number): { [string]: a
 		end
 	end
 
+	-- Scenario grants (F23): a critter added to Inventory at the first session of its day.
+	local function applyGrants(day: number, now: number)
+		for _, grant in M.grants or {} do
+			if grant.day == day then
+				Economy.accrue(p, now)
+				local id = uid("grant")
+				p.critters[id] = {
+					uid = id,
+					speciesId = grant.speciesId,
+					mutation = "None",
+					placement = "Inventory",
+					acquiredAt = now,
+				}
+				arrange(now)
+			end
+		end
+	end
+
 	local lastEnd = SIM.start
 	for day = 0, SIM.maxDays - 1 do
 		local count = if rng.chance(SIM.threeSessionShare) then 3 else 2
@@ -406,6 +442,7 @@ local function simulatePlayer(M: { [string]: any }, seed: number): { [string]: a
 			local startAt = SIM.start + day * DAY + (window[1] + rng.next() * (window[2] - window[1])) * HOUR
 			if startAt > lastEnd then
 				offline(lastEnd, startAt)
+				applyGrants(day + 1, startAt)
 				local ended = session(startAt, rng.int(SIM.sessionMinutes[1], SIM.sessionMinutes[2]))
 				-- Done at rebirth, or at max level when no egg can hatch a rebirth tier (stuck for good).
 				if out.rebirthDay or (p.denLevel >= Config.Economy.maxDenLevel and not canEverRebirth) then
@@ -446,6 +483,7 @@ end
 
 local function runScenario(scenario: any, players: number): { [string]: any }
 	local M = loadShared(scenario.overrides)
+	M.grants = scenario.grants
 	assert(#M.Catalog.validate() == 0, "CritterCatalog.validate() is not clean")
 	local results = {}
 	for seed = 1, players do
@@ -468,6 +506,10 @@ end
 local function report(run: { [string]: any })
 	local results, M = run.results, run.M
 	print(`\n## Scenario \`{run.scenario.name}\`: {run.scenario.note}\n`)
+	local C = M.Config
+	print(
+		`Config: eggPriceBase {C.Economy.eggPriceBase}, eggPriceGrowth {C.Economy.eggPriceGrowth}, upgradeCostBase {C.Economy.upgradeCostBase}, upgradeCostGrowth {C.Economy.upgradeCostGrowth}, rebirthMinTier {C.Economy.rebirthMinTier}, eggMaxTier {C.Economy.eggMaxTier}, smoke {C.Gear.items.smoke.price}, decoy {C.Gear.items.decoy.price}\n`
+	)
 	local rebirths = column(results, function(r)
 		return r.rebirthDay
 	end)
@@ -546,6 +588,51 @@ local function report(run: { [string]: any })
 			"eggs"
 		)}; {fmt(days)} h played.`
 	)
+	-- Pace check against TARGETS (only `current` decides F17).
+	local function passFail(ok: boolean): string
+		return if ok then "PASS" else "FAIL"
+	end
+	local l40days = column(results, function(r)
+		return r.levelAt[40] and r.levelAt[40].days
+	end)
+	local l40hours = column(results, function(r)
+		return r.levelAt[40] and r.levelAt[40].played
+	end)
+	local l40med = quantile(l40days, 0.5)
+	local l40ok = l40med ~= nil and l40med >= TARGETS.level40Day.min and l40med <= TARGETS.level40Day.max
+	local rbHours = column(results, function(r)
+		return r.rebirthPlayed
+	end)
+	local rbMed = quantile(rebirths, 0.5)
+	local rbOk = rbMed ~= nil
+		and rbMed >= TARGETS.rebirthDay.min
+		and rbMed <= TARGETS.rebirthDay.max
+		and #rebirths >= TARGETS.rebirthShare * #results
+		and stuck <= TARGETS.maxStuck
+	local function held(day: number): string
+		return fmt(quantile(
+			column(results, function(r)
+				return r.daily[day] and r.daily[day].held / r.daily[day].price
+			end),
+			0.5
+		))
+	end
+	print("\nPace check (targets: design/decisions/economy-pace.md)")
+	print(
+		`- Den level 40: median day {fmt(l40med)} (p10 {fmt(quantile(l40days, 0.1))}, p90 {fmt(quantile(l40days, 0.9))}), median {fmt(
+			quantile(l40hours, 0.5)
+		)} h played; {#l40days}/{#results} players reached it. Target day {fmt(TARGETS.level40Day.min)}-{fmt(
+			TARGETS.level40Day.max
+		)}: {passFail(l40ok)}`
+	)
+	print(
+		`- First rebirth eligible (den level 50 + Legendary or better): median day {fmt(rbMed)} (p10 {fmt(
+			quantile(rebirths, 0.1)
+		)}, p90 {fmt(quantile(rebirths, 0.9))}), median {fmt(quantile(rbHours, 0.5))} h played; {#rebirths}/{#results} within {SIM.maxDays} days; {stuck} stuck. Target day {TARGETS.rebirthDay.min}-{TARGETS.rebirthDay.max}, at least {TARGETS.rebirthShare * 100}% of players, {TARGETS.maxStuck} stuck: {passFail(
+			rbOk
+		)}`
+	)
+	print(`- Glow held / egg price at last session end: day 7 {held(7)}, day 28 {held(28)} (watch, no pass mark)`)
 end
 
 -- `lune run tools/sim/economy.luau 40 custom Economy.eggPriceGrowth=1.3 Economy.eggMaxTier=Mythic`
@@ -569,8 +656,35 @@ if args[2] == "custom" then
 	end
 	table.insert(SCENARIOS, { name = "custom", note = table.concat(args, " ", 3), overrides = overrides })
 end
+local function medianRebirthDay(run: { [string]: any }): number?
+	return quantile(
+		column(run.results, function(r)
+			return r.rebirthDay
+		end),
+		0.5
+	)
+end
+
+local runs: { [string]: any } = {}
 for _, scenario in SCENARIOS do
 	if args[2] == nil or args[2] == scenario.name then
-		report(runScenario(scenario, players))
+		runs[scenario.name] = runScenario(scenario, players)
+		report(runs[scenario.name])
+	end
+end
+
+-- F23 event check: the day-9 Secret against the plain Config, same players and seeds.
+if runs["event-secret-day9"] then
+	local baseline = runs["current"]
+		or runScenario({ name = "current", note = "Config as it is", overrides = {} }, players)
+	local before, after = medianRebirthDay(baseline), medianRebirthDay(runs["event-secret-day9"])
+	print("\n## Event check (F23): one Secret granted at day 9\n")
+	print(`Median first-rebirth day: current {fmt(before)}, with the day-9 Secret {fmt(after)}.`)
+	if after ~= nil and after < EVENT_MIN_REBIRTH_DAY then
+		print(
+			`LOWER THE EVENT SECRET GLOW/S (glowPerSecond in Data/Critters): the median first rebirth is day {fmt(after)}, before day {EVENT_MIN_REBIRTH_DAY}.`
+		)
+	else
+		print(`OK: the median first rebirth is not before day {EVENT_MIN_REBIRTH_DAY}.`)
 	end
 end

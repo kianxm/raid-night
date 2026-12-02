@@ -12,7 +12,8 @@ local ReplicatedStorage = game:GetService("ReplicatedStorage")
 local RunService = game:GetService("RunService")
 
 local Config = require(ReplicatedStorage:WaitForChild("Shared"):WaitForChild("Config")) :: any
-local SettingsState = require(script.Parent.Parent:WaitForChild("Hud"):WaitForChild("SettingsState"))
+
+local Theme = require(script.Parent.Parent:WaitForChild("Ui"):WaitForChild("Theme"))
 
 local GearFx = {}
 
@@ -53,7 +54,7 @@ local function step()
 	for key, entry in active do
 		if t >= entry.endsAt then
 			stop(key)
-		elseif entry.decoy and not SettingsState.get().reducedMotion then
+		elseif entry.decoy and not Theme.reducedMotion() then
 			local d = entry.decoy
 			entry.part.Position = d.from + d.dir * (Config.Gear.items.decoy.speed * (t - d.t0))
 		end
@@ -95,7 +96,7 @@ function GearFx.handle(event: any)
 				line.Material = Enum.Material.Neon
 				line.Size = Vector3.new(0.25, 0.25, length)
 				line.CFrame = CFrame.lookAt((a + b) / 2, b)
-				Debris:AddItem(line, if SettingsState.get().reducedMotion then 0.2 else 0.4)
+				Debris:AddItem(line, if Theme.reducedMotion() then 0.2 else 0.4)
 			end
 		end
 	elseif event.gearId == "smoke" then

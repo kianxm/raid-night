@@ -3,7 +3,7 @@
 	AsyncRaid (owner: raid agent): async raids on offline dens, inside pooled pocket dens (P1.3a).
 	RaidService starts it; the rules are pure, in RaidRules ("Async raids in pocket dens").
 
-	Start  Net.Requests.StartRaid (targetUserId, revengeRaidId?) -> RaidStart? Net.Limits.StartRaid,
+	Start  Net.Requests.StartRaid (targetUserId, revengeRaidId?) -> RaidStart | RaidRefusal? Net.Limits.StartRaid,
 	       one call at a time. Reads the defender's snapshot and presence, then
 	       RaidRules.canStartAsync: kill switch (this file's only flag read), raider loaded with a den
 	       and not raiding or carrying live, blocks both ways (the raider's reported list and the
@@ -28,7 +28,8 @@
 	       lock is released after escrow answers.
 	       StartRaid fails closed when presence cannot be read, and honours the shield of an
 	       escape this server just completed until the den's next snapshot carries it.
-	Log    Net.Requests.GetRaidLog -> a copy of the player's own raid log, and asks DataService to
+	Log    Net.Requests.GetRaidLog(markSeen?) -> a copy of the player's own raid log, or nil when
+	       the profile is not loaded yet (client retries). Only markSeen == true asks DataService to
 	       mark it seen (markRaidLogSeen, data's, called once it exists). Player attribute
 	       RaidLogSeenAt = the profile's raidLogSeenAt when it loaded. Display only.
 	Replay The raider's position at Replay.HZ (5 Hz, from the 10 Hz tick) plus Grab, Drop, Trap,
@@ -52,11 +53,13 @@ local Shared = ReplicatedStorage.Shared
 local Config = require(Shared.Config)
 local CritterCatalog = require(Shared.CritterCatalog)
 local Escrow = require(Shared.Escrow)
+local Matchmaking = require(Shared.Matchmaking)
 local Net = require(Shared.Net)
 local RaidRules = require(Shared.RaidRules)
 local Replay = require(Shared.Replay)
 local Types = require(Shared.Types)
 local RaidEvents = require(script.Parent.RaidEvents)
+local StudioFlags = require(script.Parent.Parent.StudioFlags)
 local Services = script.Parent.Parent.Services
 local DataService = require(Services.DataService) :: any
 local DenWorldService = require(Services.DenWorldService) :: any
@@ -85,13 +88,23 @@ export type Escape = {
 
 export type Api = {
 	rootOf: (Player) -> BasePart?,
+	serverMove: (Player, () -> ()) -> (), -- RaidService: charges the client's leg, then runs the server's move (MoveWatch)
 	isCarryingLive: (Player) -> boolean,
 	raidEnded: RemoteEvent,
 	remotes: Folder,
 	onEscape: (Escape) -> RaidRules.EscapeOutcome, -- yields while escrow runs
+	revengeTokenOpen: (raiderUserId: number, tokenId: string) -> boolean, -- an unsettled escape holds the token; yields, errors if unreadable
 }
 
+-- Revenge tokens whose escape this server is still settling, by raider then token id. Covers the
+-- gap before the escrow's Open_ entry exists; after that EscrowService.revengeTokenOpen holds it.
+local settlingRevenge: { [number]: { [string]: boolean } } = {}
+
 type Carry = { uid: string, padIndex: number, speciesId: string, weight: Types.Weight, budget: number }
+-- The shield each live raid's lock carried at acquire (a revenge takes over the den's), by raidId.
+-- Every end releases with it so the shield keeps its remaining time in RaidLocks.
+local lockShields: { [string]: number } = {}
+
 type Raid = {
 	raidId: string,
 	player: Player,
@@ -227,7 +240,9 @@ local function sendHome(player: Player)
 	local plot = DenWorldService.getPlot(player)
 	local character = player.Character
 	if plot and character and character.Parent then
-		character:PivotTo(DenWorldService.getSpawnCFrame(plot))
+		api.serverMove(player, function()
+			character:PivotTo(DenWorldService.getSpawnCFrame(plot))
+		end)
 	end
 end
 
@@ -279,9 +294,17 @@ local function endRaid(raid: Raid, reason: string)
 	if not released then
 		warn(`[AsyncRaid] pocket {raid.pocket.slot} release failed: {releaseError}`)
 	end
+	local settlingToken = raid.revengeRaidId -- set at the start; cleared below once it has settled
+	if settlingToken then
+		local mine = settlingRevenge[player.UserId] or {}
+		mine[settlingToken] = true
+		settlingRevenge[player.UserId] = mine
+	end
 	task.spawn(function()
 		local outcome: RaidRules.EscapeOutcome? = nil
 		if escaped and carry then
+			-- The escrow wait can take minutes: start it with a fresh lock TTL.
+			pcall(MatchmakingService.refreshLock, raid.defenderUserId, player.UserId, raid.raidId)
 			local ok, result = pcall(api.onEscape, {
 				raidId = raid.raidId,
 				raiderUserId = player.UserId,
@@ -299,12 +322,33 @@ local function endRaid(raid: Raid, reason: string)
 			else
 				-- Escrow may still have the raid (the raider's Open_ index): never claim "nothing".
 				warn(`[AsyncRaid] onAsyncEscape for raid {raid.raidId} failed: {result}`)
-				local inFlight = RaidRules.asyncEscapeOutcome("InFlight", nil, carry.speciesId, 0, os.time())
+				local inFlight = RaidRules.asyncEscapeOutcome(
+					"InFlight",
+					nil,
+					carry.speciesId,
+					RaidRules.lootGlow(raid.snapshot, raid.revengeRaidId ~= nil), -- the Glow on its way
+					os.time()
+				)
 				outcome = inFlight
 				rememberShield(raid.defenderUserId, inFlight.shieldUntil) -- before the lock releases
 			end
 		end
-		pcall(MatchmakingService.releaseLock, raid.defenderUserId, raid.raidId)
+		if settlingToken then
+			-- Settled here, or handed to the Open_ index (InFlight): the index check takes over.
+			local mine = settlingRevenge[player.UserId]
+			if mine then
+				mine[settlingToken] = nil
+				if next(mine) == nil then
+					settlingRevenge[player.UserId] = nil
+				end
+			end
+		end
+		-- The shield rides in the released lock (TTL = its remaining time): every server's StartRaid
+		-- refuses this den as Shielded, whatever its snapshot says.
+		local carried = lockShields[raid.raidId]
+		lockShields[raid.raidId] = nil
+		local shieldUntil = if outcome then math.max(carried or 0, outcome.shieldUntil) else carried
+		pcall(MatchmakingService.releaseLock, raid.defenderUserId, raid.raidId, shieldUntil)
 		RaidEvents.asyncEnded(player, outcome, workspace:GetServerTimeNow() - raid.startedAt)
 		debugLog(`raid {raid.raidId} on {raid.defenderUserId} ended: {reason}`)
 		if player.Parent then
@@ -408,7 +452,9 @@ local function stepRaid(raid: Raid)
 				dropCarry(raid, trap.kind)
 				local spawn = Pocket.world(raid.pocket, raid.layout.spawn.x, raid.layout.spawn.z, 3)
 				local character = player.Character :: Model
-				character:PivotTo(CFrame.lookAt(spawn, spawn - Vector3.zAxis))
+				api.serverMove(player, function()
+					character:PivotTo(CFrame.lookAt(spawn, spawn - Vector3.zAxis))
+				end)
 				raid.lastPos = spawn
 				return
 			end
@@ -488,7 +534,9 @@ local function enterPocket(
 			-- raider who leaves meanwhile is ended as Left on the first tick).
 			pcall(player.RequestStreamAroundAsync, player, spawn, STREAM_TIMEOUT)
 		end
-		character:PivotTo(CFrame.lookAt(spawn, spawn - Vector3.zAxis))
+		api.serverMove(player, function()
+			character:PivotTo(CFrame.lookAt(spawn, spawn - Vector3.zAxis))
+		end)
 		local startedAt = workspace:GetServerTimeNow()
 		local origin = pocket.origin
 		local recOk, rec = pcall(Replay.newRecorder, startedAt, origin.X, origin.Y, origin.Z)
@@ -515,6 +563,16 @@ local function enterPocket(
 			ended = false,
 		}
 		raids[player] = raid
+		if revengeRaidId ~= nil then
+			-- The token is busy from the moment the revenge raid starts, so a second StartRaid cannot
+			-- slip through the gap before an Open_ entry exists (review 09 nit 1). endRaid's spawned
+			-- block clears it once the escape has settled or was handed to the Open_ index.
+			local mine = settlingRevenge[player.UserId] or {}
+			mine[revengeRaidId] = true
+			settlingRevenge[player.UserId] = mine
+		end
+		-- Gear charges fill here, once, from the raider's levels now (a mid-raid buy waits for the next raid).
+		pcall(Gear.fillCharges, player, raidId)
 		recordFrame(raid, startedAt, spawn)
 		player:SetAttribute("CarryingUid", "")
 		player:SetAttribute("CarryingSpecies", "")
@@ -529,6 +587,13 @@ local function enterPocket(
 	end)
 	if not ok then
 		raids[player] = nil
+		local mine = if revengeRaidId ~= nil then settlingRevenge[player.UserId] else nil
+		if mine and revengeRaidId ~= nil then
+			mine[revengeRaidId] = nil
+			if next(mine) == nil then
+				settlingRevenge[player.UserId] = nil
+			end
+		end
 		pcall(Pocket.release, pocket)
 		pcall(sendHome, player) -- the raider may already be standing in the pocket
 		error(result)
@@ -538,15 +603,15 @@ end
 
 local function startRaid(player: Player, targetUserId: number, revengeRaidId: string?): (Net.RaidStart?, string?)
 	local isRevenge = revengeRaidId ~= nil
-	local flagsAllow = (Escrow.canStartTransfer(Config.Flags, "Async", isRevenge))
+	local flagsAllow = (Escrow.canStartTransfer(StudioFlags.killSwitches(), "Async", isRevenge))
 	if not flagsAllow then
 		return nil, RaidRules.Reason.SwitchedOff
 	end
 	local found = SnapshotService.get(targetUserId) -- yields
 	-- Fail closed: an owner we cannot place may be online, and is raided live instead (D-043).
-	-- A second result of false is a failed read (matchmaking handoff: getPresence returns it).
+	-- getPresence returns (row, ok): ok = false is a failed or skipped read, which is not "offline".
 	local presenceRead, presence, presenceOk = pcall(MatchmakingService.getPresence, targetUserId) -- yields
-	if not presenceRead or presenceOk == false then
+	if not presenceRead or presenceOk ~= true then
 		return nil, RaidRules.Reason.PresenceUnknown
 	end
 	local now = os.time()
@@ -560,31 +625,70 @@ local function startRaid(player: Player, targetUserId: number, revengeRaidId: st
 		losses = RaidRules.lossesToday(defender, now)
 		snapshot.shieldUntil = math.max(snapshot.shieldUntil, defender.shieldUntil)
 	end
+	-- One token, one revenge raid: refuse while an earlier escape on it has not settled (this
+	-- server's, or an Open_ record on any server). A failed read fails closed as Unavailable.
+	local revengeSettling = false
+	if revengeRaidId ~= nil then
+		revengeSettling = (settlingRevenge[player.UserId] or {})[revengeRaidId] == true
+		-- Only a token the raider really holds, against this target, is worth the Open_ reads (review 09 nit 3).
+		local held = DataService.getProfile(player.UserId)
+		local token = if held then held.revengeTokens[revengeRaidId] else nil
+		if not revengeSettling and token ~= nil and token.targetUserId == targetUserId then
+			local read, open = pcall(api.revengeTokenOpen, player.UserId, revengeRaidId) -- yields
+			if not read then
+				warn(`[AsyncRaid] revenge token check for {player.UserId} failed: {open}`)
+				return nil, "Busy"
+			end
+			revengeSettling = open == true
+		end
+	end
+	-- The lock's refusal is public: read it before the private checks (acquireLock below stays atomic).
+	local lockRefusal = MatchmakingService.peekLock(targetUserId, player.UserId, isRevenge) -- yields
+	-- The raider's own list: session report, else their last snapshot's list. If neither can be read
+	-- (nil), treat the target as blocked so canStartAsync refuses in its normal place among the
+	-- private checks (public answer Unavailable): fail closed.
+	local ownSession = SnapshotService.blockedBy(player.UserId)
+	local raiderBlocked =
+		Matchmaking.ownBlockList(ownSession, if ownSession == nil then SnapshotService.get(player.UserId) else nil) -- yields
+	if raiderBlocked == nil then
+		raiderBlocked = { targetUserId }
+	end
+	-- Last read before the check: nothing below yields, so the profile is current.
+	local raiderProfile = DataService.getProfile(player.UserId)
 	local ok, reason = RaidRules.canStartAsync({
 		flagsAllow = flagsAllow,
-		raider = DataService.getProfile(player.UserId), -- read after the yields
+		raider = raiderProfile,
 		hasDen = DenWorldService.getPlot(player) ~= nil,
 		busy = raids[player] ~= nil or api.isCarryingLive(player),
 		targetUserId = targetUserId,
 		snapshot = snapshot,
-		raiderBlocked = SnapshotService.blockedBy(player.UserId),
+		raiderBlocked = raiderBlocked,
 		defenderOnline = Players:GetPlayerByUserId(targetUserId) ~= nil
 			or RaidRules.presenceFresh(if presence then presence.at else nil, now),
+		inBand = raiderProfile ~= nil
+			and snapshot ~= nil
+			and Matchmaking.inBand(Matchmaking.denPower(raiderProfile), snapshot.power),
 		defenderLossesToday = losses,
 		revengeRaidId = revengeRaidId,
+		revengeSettling = revengeSettling,
+		lockRefusal = lockRefusal,
 		now = now,
 	})
 	if not ok or snapshot == nil then
 		return nil, reason
 	end
 	local raidId = HttpService:GenerateGUID(false)
-	local locked, why = MatchmakingService.acquireLock(targetUserId, player.UserId, raidId) -- yields
+	local locked, why, carriedShield = MatchmakingService.acquireLock(targetUserId, player.UserId, raidId, isRevenge) -- yields
 	if not locked then
-		return nil, if why == "Locked" then RaidRules.Reason.Locked else why
+		-- Past the private checks, so a lock refusal here (a race with another raid) must not say
+		-- "Locked"/"Shielded": that would prove the owner is offline.
+		return nil, if why == "Locked" or why == "Shielded" then "Busy" else why
 	end
+	lockShields[raidId] = carriedShield
 	local entered, result, refusal = pcall(enterPocket, player, raidId, snapshot, revengeRaidId)
 	if not entered or result == nil then
-		pcall(MatchmakingService.releaseLock, targetUserId, raidId)
+		lockShields[raidId] = nil
+		pcall(MatchmakingService.releaseLock, targetUserId, raidId, carriedShield)
 		if not entered then
 			warn(`[AsyncRaid] could not start raid {raidId}: {result}`)
 		end
@@ -595,7 +699,7 @@ local function startRaid(player: Player, targetUserId: number, revengeRaidId: st
 	return result, nil
 end
 
-local function onStartRaid(player: Player, targetUserId: any, revengeRaidId: any): Net.RaidStart?
+local function onStartRaid(player: Player, targetUserId: any, revengeRaidId: any): (Net.RaidStart | Net.RaidRefusal)?
 	if not allow(player, "StartRaid") or starting[player] then
 		return nil
 	end
@@ -618,22 +722,27 @@ local function onStartRaid(player: Player, targetUserId: any, revengeRaidId: any
 	end
 	if result == nil then
 		debugLog(`StartRaid refused for {player.Name} on {targetUserId}: {reason}`)
+		return { reason = RaidRules.publicRefusal(reason) }
 	end
 	return result
 end
 
-local function onGetRaidLog(player: Player): { Types.RaidLogEntry }
+-- nil = "not ready, ask again" (rate limited or the profile has not loaded yet); never an empty
+-- list for a log that exists. Only markSeen == true (the player is looking at the log) marks it seen.
+local function onGetRaidLog(player: Player, markSeen: any): { Types.RaidLogEntry }?
 	local profile = if allow(player, "GetRaidLog") then DataService.getProfile(player.UserId) else nil
 	if profile == nil then
-		return {}
+		return nil
 	end
 	local list = {}
 	for i, entry in profile.raidLog do
 		list[i] = table.clone(entry)
 	end
-	local mark = DataService.markRaidLogSeen -- data's (handoff); the attribute stays at the load value
-	if type(mark) == "function" then
-		pcall(mark, player.UserId, os.time())
+	if markSeen == true then
+		local mark = DataService.markRaidLogSeen -- data's (handoff); the attribute stays at the load value
+		if type(mark) == "function" then
+			pcall(mark, player.UserId, os.time())
+		end
 	end
 	return list
 end
@@ -668,7 +777,9 @@ local function testHook(command: string, targetUserId: any, revengeRaidId: any):
 		local character = player.Character
 		if raid and character then
 			local gate = Pocket.world(raid.pocket, raid.layout.gate.x, raid.layout.gate.z, 3)
-			character:PivotTo(CFrame.new(gate))
+			api.serverMove(player, function()
+				character:PivotTo(CFrame.new(gate))
+			end)
 			return "teleported to the gate (a carried critter must drop: TooFast)"
 		end
 		return "not raiding"
@@ -734,7 +845,7 @@ function AsyncRaid.start(injected: Api)
 	end)
 	game:BindToClose(function()
 		for _, raid in raids do
-			pcall(MatchmakingService.releaseLock, raid.defenderUserId, raid.raidId)
+			pcall(MatchmakingService.releaseLock, raid.defenderUserId, raid.raidId, lockShields[raid.raidId])
 		end
 	end)
 	local clock = 0

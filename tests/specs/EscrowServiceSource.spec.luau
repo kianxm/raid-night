@@ -67,7 +67,7 @@ end
 
 tests["DataService writes a profile outside ProfileStore only in the offline write, never a held one"] = function()
 	local code = source.codeOnly(source.read(DATA))
-	expect.eq(count(code, "GetDataStore%("), 1, "one raw DataStore")
+	expect.eq(count(code, "GetDataStore%("), 2, "the raw store: the offline write, and readSaved (read only)")
 	expect.eq(count(code, ":UpdateAsync%("), 1, "one raw write")
 	for _, call in { "SetAsync", "RemoveAsync", "IncrementAsync" } do
 		expect.eq(count(code, ":" .. call .. "%("), 0, `no raw {call}`)
@@ -260,6 +260,42 @@ tests["EscrowService hands the Glow-factor helper's accrue to DataService, which
 		"setGlowAccrue only keeps it"
 	)
 	expect.eq(count(data, "glowAccrue = "), 1, "set in one place")
+end
+
+tests["the EscrowCredit listener validates the raidId, clears parked/retry, and only wakes recovery"] = function()
+	local code = source.codeOnly(source.read(ESCROW))
+	local at = string.find(code, "DataService.onMessage(CREDIT_TOPIC", 1, true)
+	expect.truthy(at, "the credit listener exists")
+	local body = string.sub(code, at :: number, (at :: number) + 700)
+	for _, needle in
+		{
+			'type(raidId) ~= "string"',
+			"#raidId == 0",
+			"#raidId > MAX_RAID_ID_LENGTH",
+			"parked[raidId] = nil",
+			"retry[raidId] = nil",
+			"task.spawn(driveLocked, raidId, userId)",
+		}
+	do
+		expect.truthy(string.find(body, needle, 1, true), `credit listener has {needle}`)
+	end
+	-- It decides nothing itself: no profile or record write between the message and driveLocked.
+	expect.falsy(string.find(body, "DataService.updateOffline", 1, true), "no write in the listener")
+	expect.falsy(string.find(body, "saveRecord", 1, true), "no record write in the listener")
+end
+
+tests["readAbsentDebit reads the saved profile without the session lock and never writes"] = function()
+	local code = source.codeOnly(source.read(ESCROW))
+	local at = string.find(code, "readAbsentDebit = function", 1, true)
+	expect.truthy(at, "readAbsentDebit exists")
+	local body = string.sub(code, at :: number, (at :: number) + 600)
+	expect.truthy(string.find(body, "DataService.readSaved(", 1, true), "uses the lock-ignoring read")
+	expect.falsy(string.find(body, "updateOffline", 1, true), "not the locked read")
+	local data = source.codeOnly(source.read(DATA))
+	local read = source.functionBody(data, "DataService.readSaved") or ""
+	expect.truthy(string.find(read, ":GetAsync(", 1, true), "a plain GetAsync")
+	expect.falsy(string.find(read, "UpdateAsync", 1, true), "no write")
+	expect.falsy(string.find(read, "SetAsync", 1, true), "no write")
 end
 
 return tests

@@ -101,10 +101,11 @@ tests["six-tier odds chip fits its layout's chip height"] = function()
 	expect.eq(HudMath.chipRows({ "a", "b", "c" }, 2), "a  b\nc", "odd count")
 end
 
-tests["rescue rule needs no critters and low Glow"] = function()
-	expect.eq(HudMath.isRescue(0, 0, 0, 100), true, "fresh")
-	expect.eq(HudMath.isRescue(1, 0, 0, 100), false, "has critter")
-	expect.eq(HudMath.isRescue(0, 90, 10, 100), false, "can afford")
+tests["a 4-button column still fits an 801x413 phone"] = function()
+	local layout = HudMath.columnLayout(355, 4)
+	expect.truthy(HudMath.columnTop(355, layout, 4) >= HudMath.COLUMN_TOP_MARGIN, "clear of the top bar")
+	expect.eq(HudMath.columnLayout(355).name, HudMath.columnLayout(355, 3).name, "default is three buttons")
+	expect.truthy(HudMath.columnHeight(layout, 4) > HudMath.columnHeight(layout, 3), "taller with Steal")
 end
 
 return tests

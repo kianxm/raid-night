@@ -281,6 +281,7 @@ local function newWorld(seed: number)
 			-- D-033: debits that took nothing at all.
 			emptyLive = 0,
 			emptyAsync = 0,
+			asyncShielded = 0,
 			-- P1.1: async debits written to an unheld profile, repeats that found them already
 			-- there, messages sent (a crashed server's lock among them) and debits they delivered.
 			offlineDebits = 0,
@@ -318,6 +319,8 @@ local function newWorld(seed: number)
 		local onPad = target ~= nil and target.placement == "Pad"
 		local stats = world.stats
 		local live = Escrow.kindOf(r) == "Live"
+		-- Review 08: a non-revenge async debit inside the shield takes nothing and records nothing.
+		local shieldedAsync = not live and not r.isRevenge and applied.at < before.shieldUntil
 		if live then
 			-- D-036 and D-037, both ways: protected by the rule at the debit (the record's grab-time
 			-- rate counted) <=> the debit leaves the critter on its pad. RaidRules.liveProtected (what
@@ -401,7 +404,10 @@ local function newWorld(seed: number)
 			end
 		else
 			local atCap = RaidRules.lossesToday(before, applied.at) >= Config.Limits.maxLossesPerDay
-			if applied.critter then
+			if shieldedAsync then
+				assert(applied.critter == nil, `{raidId}: an async debit took a critter from a shielded den`)
+				stats.asyncShielded += 1
+			elseif applied.critter then
 				assert(not atCap, `{raidId}: an async debit took a critter at the daily cap`)
 				stats.asyncTaken += 1
 			elseif atCap and onPad then
@@ -413,8 +419,9 @@ local function newWorld(seed: number)
 		-- stored at the debit (the snapshot's figure plays no part). Never more than is stored.
 		local stored = math.max(math.floor(before.stored), 0)
 		local bonus = if r.isRevenge then 1 + Config.Loot.revengeBonus else 1
-		local glowRule = if live
-			then math.min(stored, r.glowRequested)
+		local glowRule = if shieldedAsync
+			then 0
+			elseif live then math.min(stored, r.glowRequested)
 			else math.floor(stored * Config.Loot.storedGlowShare * bonus)
 		expect.eq(applied.glow, glowRule, `{raidId}: the Glow a {Escrow.kindOf(r)} debit takes`)
 		expect.eq(after.stored, before.stored - applied.glow, `{raidId}: taken from storage`)
@@ -424,13 +431,15 @@ local function newWorld(seed: number)
 		local empty = applied.critter == nil and applied.glow == 0
 		local pairBefore = RaidRules.pairCount(before, r.raiderUserId, applied.at)
 		local pairAfter = RaidRules.pairCount(after, r.raiderUserId, applied.at)
-		if live and empty then
+		if (live and empty) or shieldedAsync then
 			expect.eq(after.shieldUntil, before.shieldUntil, `{raidId}: an empty live debit gave a shield`)
 			expect.eq(after.revengeTokens[raidId], nil, `{raidId}: an empty live debit gave a revenge token`)
 			expect.eq(countKeys(after.revengeTokens), countKeys(before.revengeTokens), `{raidId}: revenge tokens`)
 			expect.eq(pairAfter, pairBefore, `{raidId}: an empty live debit used up the pair slot`)
 			expect.truthy(sameLog(before.raidLog, after.raidLog), `{raidId}: an empty live debit wrote the raid log`)
-			stats.emptyLive += 1
+			if live then
+				stats.emptyLive += 1
+			end
 		else
 			local shield = math.max(before.shieldUntil, applied.at + Config.Shield.afterSuccessfulRaidSeconds)
 			expect.eq(after.shieldUntil, shield, `{raidId}: the defender's shield`)
@@ -465,7 +474,8 @@ local function newWorld(seed: number)
 			local empty = applied.critter == nil and applied.glow == 0
 			local async = Escrow.kindOf(r) == "Async"
 			if applied.role == "Debit" then
-				if async or not empty then -- D-033: an empty live debit counts nothing
+				local shielded = async and not r.isRevenge and applied.at < before.shieldUntil
+				if (async and not shielded) or not empty then -- D-033: an empty live debit counts nothing
 					local key = tostring(r.raiderUserId)
 					counted[key] = (counted[key] or 0) + 1
 				end
@@ -1324,6 +1334,7 @@ tests["1,000 raids with crashes, duplicates, races and long absences never dupli
 	expect.truthy(stats.shrinkDefeated > 0, "a shrunk den that the debit-time base would have protected")
 	expect.truthy(stats.emptyLive > 0, "a live debit took nothing and granted nothing")
 	expect.truthy(stats.emptyAsync > 0, "an async debit took nothing and still recorded the raid")
+	expect.truthy(stats.asyncShielded > 0, "an async debit landed on a shielded den and took nothing")
 	-- Without these it would not prove that a refill lifts protection (D-036).
 	expect.truthy(stats.plannedShrinks > 0, "an owner emptied the den before the grab and refilled it after")
 	expect.truthy(stats.refillReopened > 0, "a live steal landed on a den the day's base alone would protect")

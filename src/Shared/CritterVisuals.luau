@@ -11,6 +11,8 @@
 	  mutationLook(mutation)         the in-engine mutation effect (style bible): Shiny sparkle
 	                                 overlay, Moonlit pale blue rim light, Haunted translucent with
 	                                 green wisps, Golden gold material swap
+	  fitMeshScale(x, y, z, tier)    scale that fits a generated mesh to the tier's placeholder size
+	  yawRadians(ids)                the mesh's facing fix from CritterModels `yaw`
 	  effects(tier, mutation)        the named effects the builder adds, in build order
 	  idleFor(tier, hasAnimation)    the den idle: a gentle bob and sway, none when the real model
 	                                 brings its own idle animation
@@ -232,6 +234,25 @@ function CritterVisuals.fitScale(currentHeight: number, tier: Tier): number
 		return 1
 	end
 	return CritterVisuals.tierLook(tier).height / currentHeight
+end
+
+-- Scale that fits a generated mesh of size (x, y, z) to its tier: the largest dimension becomes the
+-- tier's placeholder size times Config.CritterMesh.fitFactor. 1 when any dimension is unusable.
+function CritterVisuals.fitMeshScale(x: number, y: number, z: number, tier: Tier): number
+	local largest = math.max(x, y, z)
+	if not (x > 0 and y > 0 and z > 0 and largest < math.huge) then
+		return 1
+	end
+	return CritterVisuals.tierLook(tier).placeholderSize * Config.CritterMesh.fitFactor / largest
+end
+
+-- A mesh's yaw in radians from its ids; 0 when missing or not a finite number.
+function CritterVisuals.yawRadians(ids: ModelIds?): number
+	local yaw = if ids then ids.yaw else nil
+	if type(yaw) ~= "number" or yaw ~= yaw or yaw == math.huge or yaw == -math.huge then
+		return 0
+	end
+	return math.rad(yaw)
 end
 
 -- The ONE glowing feature (style bible): the placeholder's "Glow" part, or a real model's part

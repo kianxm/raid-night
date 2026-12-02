@@ -76,7 +76,7 @@ export type RevengeToken = {
 	raidId: string, -- the raid that created this token
 	targetUserId: number, -- the raider, who becomes the revenge target
 	expiresAt: number,
-	shieldBypassUsed: boolean, -- revenge may ignore the target's shield once
+	shieldBypassUsed: boolean, -- not written today (always false); the token is spent by the escape's credit (D-054)
 }
 
 export type RaidDirection = "Incoming" | "Outgoing"
@@ -194,6 +194,11 @@ export type PlayerProfile = {
 	receipts: { [string]: PurchaseReceipt }?,
 	eventPasses: { [string]: number }?, -- event id -> unix seconds its event pass was granted
 	accessories: { [string]: number }?, -- critter accessory id -> how many owned (cosmetic only)
+	-- Night events (F23). Missing = default, no migration. Written only by DataService
+	-- (grantEventShards, buyEventItem) through Shared/Events; read through its helpers.
+	moonShards: number?, -- the event wallet (whole number >= 0); default 0
+	eventBuys: { [string]: number }?, -- "<eventId>/<itemId>" -> purchases made; default none
+	eventShardsToday: { day: number, amount: number }?, -- day = floor(now / 86400) UTC; for the daily cap
 }
 
 -- Snapshots and matchmaking ---------------------------------------------------------------------

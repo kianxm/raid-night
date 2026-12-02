@@ -102,6 +102,21 @@ function Profile.prepare(data: any, userId: number, now: number): PlayerProfile
 		profile.lossDay = fresh.lossDay
 	end
 	assert(profile.userId == userId, `Profile.prepare: save belongs to {profile.userId}, not {userId}`)
+	-- Review 03 nit 1: a corrupt money field would spoil income for good (NaN) or throw on every
+	-- accrue (missing timestamp). Repair it once, silently (pure module: no warn; DataService's load path logs nothing here).
+	local function finite(v: any): boolean
+		return type(v) == "number" and v == v and v ~= math.huge and v ~= -math.huge
+	end
+	local pdata: any = profile
+	if not finite(pdata.storedUpdatedAt) then
+		pdata.storedUpdatedAt = now
+	end
+	for _, key in { "stored", "glow" } do
+		local v = pdata[key]
+		if not finite(v) or v < 0 then
+			pdata[key] = 0
+		end
+	end
 	RaidRules.resetDailyIfNeeded(profile, now)
 	RaidRules.pruneRevengeTokens(profile, now)
 	return profile

@@ -13,7 +13,7 @@
 
 	Rules every caller can rely on:
 	  - validate(event, fields) refuses an unknown event, an unknown or missing field, a wrong
-	    type, a string outside its enum (or, for an id field, not a short server identifier), and a
+	    type, a string outside its enum (a purchase's product is one: Analytics.PRODUCTS), and a
 	    number that is NaN, infinite, negative, out of range or not whole where it must be.
 	  - encode(event, fields) is validate plus the payload: { value, slots = { "Tier - Rare", ... } }.
 	  - funnelSteps(event, fields) derives the funnel steps an event completes, so callers only
@@ -25,6 +25,7 @@
 ]]
 
 local CritterCatalog = require("./CritterCatalog")
+local Config = require("./Config")
 local Profile = require("./Profile")
 
 local Analytics = {}
@@ -32,7 +33,7 @@ local Analytics = {}
 -- Field kinds ------------------------------------------------------------------------------------
 
 export type FieldSpec = {
-	kind: "enum" | "bool" | "number" | "id",
+	kind: "enum" | "bool" | "number",
 	values: { string }?, -- enum: the allowed strings
 	min: number?, -- number: smallest allowed (default 0)
 	max: number?, -- number: largest allowed (default none)
@@ -69,7 +70,19 @@ Analytics.TIERS = table.freeze(TIERS)
 Analytics.MAX_SLOTS = 3
 Analytics.MAX_EVENTS = 100 -- Roblox: custom event names per experience
 Analytics.MAX_COMBINATIONS = 8000 -- Roblox: unique custom-field combinations before "Other"
-Analytics.MAX_ID_LENGTH = 32
+
+-- A purchase's product: the server's own Config.Purchases key (a pass or a developer product), or
+-- "unknown" for a receipt that matches none. Built at load, so the set is closed and counted.
+local PRODUCTS: { string } = {}
+for _, group in { Config.Purchases.passes, Config.Purchases.products } do
+	for key in group :: any do
+		assert(key ~= "unknown" and not table.find(PRODUCTS, key), `Analytics: duplicate product key {key}`)
+		table.insert(PRODUCTS, key)
+	end
+end
+table.sort(PRODUCTS)
+table.insert(PRODUCTS, "unknown")
+Analytics.PRODUCTS = table.freeze(PRODUCTS)
 
 -- Onboarding steps come from Profile.ONBOARDING_STEPS, the persisted list, so a step added there
 -- (always at the end) widens onboarding_step without an edit here. Step n is labelled "<n> <id>".
@@ -82,6 +95,12 @@ for index, step in Profile.ONBOARDING_STEPS do
 end
 
 local MODES = { "Async", "Live" }
+
+local MUTATIONS: { string } = {}
+for name in Config.Mutations :: any do
+	table.insert(MUTATIONS, name)
+end
+table.sort(MUTATIONS)
 
 -- Buckets ----------------------------------------------------------------------------------------
 
@@ -234,8 +253,15 @@ local EVENTS: { [string]: EventSpec } = {
 		},
 	},
 	notification_sent = {
-		fields = { category = enum({ "revenge", "storage", "event" }), result = enum({ "Sent", "Throttled" }) },
-		slots = { shown("category", "Category"), shown("result", "Result") },
+		-- attributedTo: whose Player the event is logged on. A revenge send for a defender who is
+		-- offline (nearly every real one) is reported by the raider's server, so it is logged on the
+		-- raider.
+		fields = {
+			category = enum({ "revenge", "storage", "event" }),
+			result = enum({ "Sent", "Throttled", "Capped" }),
+			attributedTo = enum({ "Defender", "Raider" }),
+		},
+		slots = { shown("category", "Category"), shown("result", "Result"), shown("attributedTo", "Logged on") },
 	},
 	notification_join = {
 		fields = { category = enum({ "revenge", "storage", "event" }) },
@@ -250,11 +276,20 @@ local EVENTS: { [string]: EventSpec } = {
 		slots = { shown("accepted", "Accepted") },
 	},
 	purchase = {
-		-- product: the server's own product key (e.g. "VipPass"), never a name from a player.
-		fields = { product = { kind = "id" }, price = AMOUNT },
+		-- product: the server's own Config.Purchases key (e.g. "vip"), never a name from a player.
+		fields = { product = enum(PRODUCTS), price = AMOUNT },
 		value = "price",
 		slots = { shown("product", "Product") },
 		essential = true,
+	},
+	purchase_refused = {
+		-- A receipt the server would not grant (PurchaseService canGrant said no). Not in the
+		-- playbook's Appendix A; `product` is the server's key or "unknown", never a client name.
+		fields = {
+			product = enum(PRODUCTS),
+			reason = enum({ "off", "product", "restricted", "policy_unknown", "cap", "owned", "event", "other" }),
+		},
+		slots = { shown("product", "Product"), shown("reason", "Reason") },
 	},
 	rebirth = {
 		fields = { count = { kind = "number", whole = true, min = 1 }, daysSinceJoin = AMOUNT },
@@ -268,6 +303,25 @@ local EVENTS: { [string]: EventSpec } = {
 				{ "0-1d", "1-3d", "3-7d", "7-14d", "14-30d", "30d+" }
 			),
 		},
+	},
+	-- Night events (F23). Not in Appendix A's original list; one event runs at a time, so no event id.
+	event_started_seen = {
+		-- Once per player per session while an event is active.
+		fields = { hoursSinceStart = AMOUNT },
+		value = "hoursSinceStart",
+		slots = {
+			bucketed("hoursSinceStart", "Since start", { 0, 6, 24, 48 }, { "0-6h", "6-24h", "1-2d", "2d+" }),
+		},
+	},
+	event_wisp_collected = {
+		fields = { shards = AMOUNT, capped = BOOL }, -- capped: the daily cap trimmed or stopped the grant
+		value = "shards",
+		slots = { shown("capped", "Capped") },
+	},
+	event_item_bought = {
+		fields = { kind = enum({ "egg", "critter" }), price = AMOUNT, mutation = enum(MUTATIONS) },
+		value = "price",
+		slots = { shown("kind", "Kind"), shown("mutation", "Mutation") },
 	},
 	session_end = {
 		fields = { sessionSeconds = AMOUNT, raids = COUNT, steals = COUNT },
@@ -335,14 +389,14 @@ end
 -- standard Enum.AnalyticsEconomyTransactionType names; sku says which source or sink.
 export type EconomyFlow = {
 	flow: "Source" | "Sink",
-	currency: "Glow" | "DenGlow",
+	currency: "Glow" | "DenGlow" | "MoonShards",
 	transactionType: string,
 	sku: string,
 }
 
 local function flow(
 	kind: "Source" | "Sink",
-	currency: "Glow" | "DenGlow",
+	currency: "Glow" | "DenGlow" | "MoonShards",
 	transactionType: string,
 	sku: string
 ): EconomyFlow
@@ -364,6 +418,11 @@ Analytics.ECONOMY = table.freeze({
 	DenOfflineIncome = flow("Source", "DenGlow", "TimedReward", "OfflineIncome"),
 	DenCollect = flow("Sink", "DenGlow", "Gameplay", "Collect"),
 	DenRaided = flow("Sink", "DenGlow", "Gameplay", "Raided"),
+	DenRebirth = flow("Sink", "DenGlow", "Gameplay", "Rebirth"),
+	-- MoonShards (night events, F23): earn-only currency; the item id goes in event_item_bought
+	WispShards = flow("Source", "MoonShards", "Gameplay", "Wisp"),
+	RaidShards = flow("Source", "MoonShards", "Gameplay", "RaidEscape"),
+	EventShop = flow("Sink", "MoonShards", "Shop", "EventShop"),
 }) :: { [string]: EconomyFlow }
 
 local function isFinite(value: any): boolean
@@ -397,13 +456,6 @@ local function checkField(name: string, spec: FieldSpec, value: any): string?
 	elseif spec.kind == "enum" then
 		if type(value) ~= "string" or not table.find(spec.values :: { string }, value) then
 			return `{name} is not one of its allowed values`
-		end
-		return nil
-	elseif spec.kind == "id" then
-		-- A short server identifier: a letter, then letters, digits or underscores. Never spaces or
-		-- punctuation, so free text cannot pass.
-		if type(value) ~= "string" or #value > Analytics.MAX_ID_LENGTH or not string.match(value, "^%a[%w_]*$") then
-			return `{name} must be a server identifier of at most {Analytics.MAX_ID_LENGTH} characters`
 		end
 		return nil
 	end
@@ -601,24 +653,42 @@ end
 
 -- Budget ----------------------------------------------------------------------------------------
 
--- Per player: a burst of CAPACITY events, refilled at REFILL_PER_MINUTE. Roblox documents one
--- experience-wide limit of 120 + 20 x CCU calls per minute, so 15 per player per minute (steady)
--- keeps every server under it with room for the essential events, which skip the budget.
+-- Per player, two buckets (a burst, refilled per minute). Roblox documents one experience-wide limit
+-- of 120 + 20 x CCU calls per minute, so the two together refill 20 a minute per player (steady):
+-- 10 for events and funnel steps, 10 for economy events (auto-collect alone logs 6 a minute), which therefore cannot be starved by
+-- cheap client-driven events (a portal refresh, an egg buy). The essential events (session_end,
+-- purchase) skip both.
 Analytics.BUDGET_CAPACITY = 20
-Analytics.BUDGET_REFILL_PER_MINUTE = 15
+Analytics.BUDGET_REFILL_PER_MINUTE = 10
+Analytics.ECONOMY_BUDGET_CAPACITY = 10
+Analytics.ECONOMY_BUDGET_REFILL_PER_MINUTE = 10 -- above auto-collect's 6 flows a minute (review 14)
 
-export type Budget = { tokens: number, at: number }
+export type Budget = { tokens: number, at: number, capacity: number, perMinute: number }
 
 function Analytics.newBudget(now: number): Budget
-	return { tokens = Analytics.BUDGET_CAPACITY, at = if isFinite(now) then now else 0 }
+	return {
+		tokens = Analytics.BUDGET_CAPACITY,
+		at = if isFinite(now) then now else 0,
+		capacity = Analytics.BUDGET_CAPACITY,
+		perMinute = Analytics.BUDGET_REFILL_PER_MINUTE,
+	}
+end
+
+-- The economy events' own bucket.
+function Analytics.newEconomyBudget(now: number): Budget
+	local budget = Analytics.newBudget(now)
+	budget.tokens = Analytics.ECONOMY_BUDGET_CAPACITY
+	budget.capacity = Analytics.ECONOMY_BUDGET_CAPACITY
+	budget.perMinute = Analytics.ECONOMY_BUDGET_REFILL_PER_MINUTE
+	return budget
 end
 
 -- Refills by the time since the last call (`now` in seconds, any monotonic clock), then spends one
 -- token if there is one. A NaN, infinite or backwards `now` refills nothing.
 function Analytics.take(budget: Budget, now: number): boolean
 	if isFinite(now) and now > budget.at then
-		local refill = (now - budget.at) * Analytics.BUDGET_REFILL_PER_MINUTE / 60
-		budget.tokens = math.min(Analytics.BUDGET_CAPACITY, budget.tokens + refill)
+		local refill = (now - budget.at) * budget.perMinute / 60
+		budget.tokens = math.min(budget.capacity, budget.tokens + refill)
 		budget.at = now
 	end
 	if budget.tokens >= 1 then
@@ -628,12 +698,20 @@ function Analytics.take(budget: Budget, now: number): boolean
 	return false
 end
 
+-- Whether an event may be logged on a Player object: one still under Players always; one that has
+-- left (Parent nil, as at shutdown) only while its session is still open, so session_end logs
+-- (once: sessionEnded forgets the session first) and nothing reopens a session after the leave.
+function Analytics.acceptPlayer(parented: boolean, hasSession: boolean): boolean
+	return parented or hasSession
+end
+
 -- NotificationService's analytics call point ------------------------------------------------------
 
 --[[
 	Maps a NotificationService `track(event, fields)` call (P2.7, its one analytics call point) to
 	this schema. Its fields carry `userId` (the Player to log on), and extra keys such as `raidId`
-	that analytics never keeps (high cardinality). Returns (userId, fields) or nil for anything that
+	that analytics never keeps (high cardinality); `attributedTo` ("Raider" when `userId` is the
+	raider standing in for an offline defender) is kept, default "Defender". Returns (userId, fields) or nil for anything that
 	is not one of its four events or has no usable userId. Validation still runs on the result.
 ]]
 function Analytics.fromNotification(event: any, fields: any): (number?, { [string]: any }?)
@@ -642,7 +720,12 @@ function Analytics.fromNotification(event: any, fields: any): (number?, { [strin
 	end
 	local userId = fields.userId :: number
 	if event == "notification_sent" then
-		return userId, { category = fields.category, result = fields.result or "Sent" }
+		return userId,
+			{
+				category = fields.category,
+				result = fields.result or "Sent",
+				attributedTo = fields.attributedTo or "Defender",
+			}
 	elseif event == "notification_join" then
 		-- Launch data carries only revenge raids today.
 		return userId, { category = fields.category or "revenge" }

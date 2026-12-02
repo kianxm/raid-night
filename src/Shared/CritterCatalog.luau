@@ -36,7 +36,7 @@ CritterCatalog.TIER_GLOW_RANGE = table.freeze({
 	Epic = { 80, 150 },
 	Legendary = { 300, 600 },
 	Mythic = { 1500, 3000 },
-	Secret = { 10000, math.huge },
+	Secret = { 3001, math.huge }, -- above Mythic (F23: the event Secret is 4,000)
 }) :: { [string]: { number } }
 
 -- Personality rules from the style bible (D-038): variety, and never a distressed critter.

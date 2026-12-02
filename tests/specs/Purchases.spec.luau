@@ -12,6 +12,7 @@ local rngLib = require("../lib/rng")
 local Economy = require("../../src/Shared/Economy")
 local Config = require("../../src/Shared/Config")
 local Profile = require("../../src/Shared/Profile")
+local RaidRules = require("../../src/Shared/RaidRules")
 local Types = require("../../src/Shared/Types")
 
 type PlayerProfile = Types.PlayerProfile
@@ -291,6 +292,11 @@ tests["productById finds created products only"] = function()
 	expect.eq(Economy.productById(-3), nil, "negative")
 	expect.eq(Economy.productById(1.5), nil, "fraction")
 	expect.eq(Economy.productById(987654321), nil, "unknown")
+	local catalog = { products = { shield = { kind = "shield", id = 9000001 } } }
+	local key, item = Economy.productById(9000001, catalog)
+	expect.eq(key, "shield", "a given catalog is searched")
+	expect.eq(item, catalog.products.shield, "its entry")
+	expect.eq(Economy.productById(9000001), nil, "Config is untouched")
 end
 
 tests["the vault slot pass adds a slot that is not saved"] = function()
@@ -665,6 +671,85 @@ tests["shopOffers never offers what purchaseOffered refuses"] = function()
 			expect.truthy(Economy.purchaseOffered(group[offer.key], policy :: any), offer.key)
 		end
 	end
+end
+
+tests["shopOffers: the event pass is hidden once the player holds the current event's pass"] = function()
+	local catalog = createdCatalog("week1")
+	local now = 1_000_000
+	local holds = { shieldUntil = 0, eventPasses = { week1 = now - 5 } }
+	expect.falsy(keysOf(Economy.shopOffers(catalog, KNOWN :: any, nil, holds, now)).eventPass, "owned this event")
+	local old = { shieldUntil = 0, eventPasses = { week0 = now - 5 } }
+	expect.truthy(keysOf(Economy.shopOffers(catalog, KNOWN :: any, nil, old, now)).eventPass, "an old event's pass")
+	expect.truthy(keysOf(Economy.shopOffers(catalog, KNOWN :: any, nil, { shieldUntil = 0 }, now)).eventPass, "none")
+end
+
+tests["shopOffers: the shield is offered only when it adds its full time under the cap"] = function()
+	local catalog = createdCatalog("week1")
+	local now = 1_000_000
+	local room = Config.Shield.maxStackSeconds - Config.Shield.purchasedSeconds
+	local function offered(remaining: number): boolean
+		local player = { shieldUntil = now + remaining }
+		return keysOf(Economy.shopOffers(catalog, KNOWN :: any, nil, player, now)).shield == true
+	end
+	expect.truthy(offered(0), "no shield")
+	expect.truthy(offered(-500), "expired shield")
+	expect.truthy(offered(room), "exactly fits")
+	expect.falsy(offered(room + 1), "one second too much")
+	expect.falsy(offered(Config.Shield.maxStackSeconds), "at the cap")
+	-- The offer agrees with what a purchase would add.
+	for _, remaining in { 0, room, room + 1, Config.Shield.maxStackSeconds } do
+		local probe = { shieldUntil = now + remaining }
+		RaidRules.applyPurchasedShield(probe :: any, now)
+		local added = probe.shieldUntil - (now + remaining)
+		expect.eq(added == Config.Shield.purchasedSeconds, offered(remaining), `remaining {remaining}`)
+	end
+end
+
+tests["processReceipt: a grant that fails or errors takes the receipt back"] = function()
+	for _, mode in { "false", "error" } do
+		local recorded = false
+		local steps: any = {
+			hasReceipt = function(): boolean
+				return recorded
+			end,
+			canGrant = function(): boolean
+				return true
+			end,
+			record = function(): boolean
+				recorded = true
+				return true
+			end,
+			grant = function(): boolean
+				if mode == "error" then
+					error("boom")
+				end
+				return false
+			end,
+			save = function(): boolean
+				return true
+			end,
+			undo = function()
+				recorded = false
+			end,
+		}
+		expect.eq(Economy.processReceipt(steps), "NotProcessedYet", mode)
+		expect.falsy(recorded, `{mode}: receipt removed`)
+		expect.eq(Economy.processReceipt(steps), "NotProcessedYet", `{mode}: redelivery is not acknowledged`)
+	end
+end
+
+tests["a failed pass-ownership check retries on the Config backoff, then stops"] = function()
+	local schedule = Config.Purchases.passCheckBackoffSeconds
+	expect.truthy(#schedule >= 3, "several retries")
+	local last = 0
+	for i, seconds in schedule do
+		expect.eq(Economy.passCheckDelay(i), seconds)
+		expect.truthy(seconds > 0 and seconds >= last, "positive and not shrinking")
+		last = seconds
+	end
+	expect.eq(Economy.passCheckDelay(#schedule + 1), nil, "schedule used up")
+	expect.eq(Economy.passCheckDelay(0), nil)
+	expect.eq(Economy.passCheckDelay(1.5), nil)
 end
 
 return tests

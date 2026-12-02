@@ -45,6 +45,17 @@ Plots.Layout = table.freeze({
 	tutorialX = 0,
 	tutorialZ = 42, -- 14 studs past the den's front border (local z = plotSize / 2)
 	tutorialRadius = 5,
+	-- The Shop stall (F18, D1): a landmark on each den's street frontage, left of the tutorial den,
+	-- in frame from the den spawn. Footprint stallSize (x, z); its front faces back at the den.
+	stallX = -13,
+	stallZ = 36,
+	stallSize = 8,
+	stallDepth = 4,
+	stallHeight = 6,
+	-- Night event wisp markers (F23): a ring on the plaza, clear of the PlazaSpawn pad at the centre.
+	wispSpotCount = 6,
+	wispRingRadius = 15,
+	wispHoverHeight = 3, -- studs above the plaza floor
 })
 
 local L = Plots.Layout
@@ -190,6 +201,17 @@ function Plots.pushOutside(plot: number, x: number, z: number, margin: number): 
 		return cx + (if dx < 0 then -out else out), z
 	end
 	return x, cz + (if dz < 0 then -out else out)
+end
+
+-- Where the night event's wisps may appear: wispSpotCount (x, z) points on a ring of
+-- wispRingRadius around the plaza centre. Always inside plazaRadius and well clear of PlazaSpawn.
+function Plots.wispSpots(): { { x: number, z: number } }
+	local spots = {}
+	for index = 1, L.wispSpotCount do
+		local angle = (index - 1) / L.wispSpotCount * 2 * math.pi + math.pi / 6
+		table.insert(spots, { x = math.cos(angle) * L.wispRingRadius, z = math.sin(angle) * L.wispRingRadius })
+	end
+	return spots
 end
 
 -- Which plot (x, z) is in, or nil for the street, plaza and outside the map.

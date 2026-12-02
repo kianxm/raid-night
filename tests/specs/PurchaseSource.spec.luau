@@ -150,8 +150,8 @@ tests["ProcessReceipt grants in one place, only on processReceipt's PurchaseGran
 	)
 	local decide = source.functionBody(code, "decide") or ""
 	-- B1 (#127): wait for the load (and the policy) before deciding, then fetch both again.
-	local waitAt = string.find(decide, "DataService%.getProfile%(userId%) ~= nil")
-	local refetchAt = string.find(decide, "local profile = DataService%.getProfile%(userId%)")
+	local waitAt = string.find(decide, "profileOf%(userId%) ~= nil")
+	local refetchAt = string.find(decide, "local profile = profileOf%(userId%)")
 	local stepsAt = string.find(decide, "Economy%.processReceipt%(")
 	expect.truthy(
 		waitAt and refetchAt and stepsAt and waitAt < refetchAt and refetchAt < stepsAt,
@@ -186,7 +186,7 @@ tests["UpgradeGear is served by IncomeService: guarded, Glow only, through Econo
 	local upgrade = source.functionBody(rest, "upgradeGear") or ""
 	expect.truthy(string.find(upgrade, 'type%(gearId%) ~= "string"'), "the client's id is type-checked")
 	expect.eq(count(upgrade, "Economy%.buyGear%("), 1, "one buyGear call")
-	expect.truthy(string.find(rest, "GearRules%.switchedOn%(Config%.Gear, gearId%)"), "the gear kill switches")
+	expect.truthy(string.find(rest, "GearRules%.switchedOn%(gear, gearId%)"), "the gear kill switches")
 	expect.truthy(string.find(rest, "upgradeCost = GearRules%.upgradeCost"), "GearRules' price")
 	expect.truthy(string.find(rest, "setLevel = Profile%.setGearLevel"), "C6's level writer")
 	local income = source.codeOnly(source.read(INCOME))
@@ -213,10 +213,62 @@ tests["GetShopOffers is rate-limited, waits for the policy and uses Economy.shop
 	expect.truthy(string.find(get, "policyKnown = state%.restricted ~= nil"), "reports an unknown policy")
 	local offers = source.functionBody(code, "PurchaseService.offers") or ""
 	expect.truthy(
-		string.find(offers, "Economy%.shopOffers%(Config%.Purchases, PurchaseService%.policyOf%(userId%)"),
+		string.find(offers, "Economy%.shopOffers%(catalog%(%), PurchaseService%.policyOf%(userId%)"),
 		"pure rules"
 	)
 	expect.truthy(string.find(code, "pcall%(getShopOffers, player%)"), "errors never reach the client")
+end
+
+-- F12 review 12: the Studio hook cannot reach a live server.
+tests["the test hook is installed only in Studio, and studio overrides are written only by the hook"] = function()
+	local code = source.codeOnly(source.read(PURCHASE))
+	local install = source.functionBody(code, "installTestHook") or ""
+	expect.truthy(
+		string.find(install, "^function installTestHook%(%)%s*if not RunService:IsStudio%(%) then%s*return%s*end"),
+		"early return first"
+	)
+	local bindableAt = string.find(install, "Instance%.new", 1)
+	local guardAt = string.find(install, "RunService:IsStudio%(%)")
+	expect.truthy(guardAt and bindableAt and guardAt < bindableAt, "the guard comes before the hook is built")
+	expect.eq(count(code, "installTestHook%(%)"), 2, "defined once, called once")
+	-- studio.* assignments: only inside the hook's functions and the PlayerRemoving clears.
+	local allowed = {}
+	for _, name in { "setFlag", "setPolicy", "testHook" } do
+		table.insert(allowed, source.functionBody(code, name) or "")
+	end
+	local remaining = code
+	for _, body in allowed do
+		expect.truthy(#body > 0, "hook function found")
+		local from, to = string.find(remaining, body, 1, true)
+		expect.truthy(from, "hook body located")
+		remaining = string.sub(remaining, 1, (from :: number) - 1) .. string.sub(remaining, (to :: number) + 1)
+	end
+	local clears = 0
+	for line in string.gmatch(remaining, "[^\n]+") do
+		if string.find(line, "studio%.[%w_]+[%[%]%w_%.]*%s*=[^=]") and not string.find(line, "^%s*local ") then
+			if string.find(line, "^%s*studio%.%w+%[player%.UserId%] = nil$") then
+				clears += 1
+			else
+				expect.truthy(false, `studio override written outside the hook: {line}`)
+			end
+		end
+	end
+	expect.eq(clears, 3, "the three PlayerRemoving clears")
+end
+
+tests["Config.Flags.purchases is false, unconditionally"] = function()
+	expect.eq(Config.Flags.purchases, false, "Config.Flags.purchases")
+end
+
+tests["a refused receipt is logged and sent to analytics; the offer list uses the profile"] = function()
+	local code = source.codeOnly(source.read(PURCHASE))
+	local decide = source.functionBody(code, "decide") or ""
+	expect.truthy(string.find(decide, 'track%(player, "purchase_refused"'), "refusal analytics")
+	expect.truthy(string.find(decide, "refused receipt"), "refusal warn")
+	expect.truthy(string.find(decide, "info%.CurrencySpent"), "logs what was spent")
+	expect.truthy(string.find(decide, "undo = function"), "a failed grant takes the receipt back")
+	local offers = source.functionBody(code, "PurchaseService.offers") or ""
+	expect.truthy(string.find(offers, "os%.time%(%)"), "offers pass the clock")
 end
 
 tests["purchase analytics: only a first grant or a confirmed pass, never a redelivery"] = function()
@@ -268,6 +320,22 @@ tests["economy analytics call points use the P2.9 schema's events and flows"] = 
 	for _, flowId in wanted.flows do
 		expect.truthy(seenFlows[flowId], `{flowId} is logged`)
 	end
+end
+
+tests["a failed pass check retries on the Config backoff, keeps going at the last interval, and stops when the player leaves"] = function()
+	local code = source.codeOnly(source.read(PURCHASE))
+	local body = source.functionBody(code, "checkPass") or ""
+	expect.truthy(string.find(body, "while player%.Parent == Players"), "stops when the player leaves")
+	expect.truthy(string.find(body, "Economy%.passCheckDelay%(retry%)"), "delay comes from Config via Economy")
+	expect.truthy(string.find(body, "task%.wait%(delay%)"))
+	expect.truthy(string.find(body, "schedule%[#schedule%]"), "past the schedule it repeats the last interval")
+	expect.truthy(not string.find(body, "warn%("), "no giving up")
+	expect.truthy(not string.find(body, "delay == nil"), "no giving up")
+	expect.truthy(string.find(body, "PassCheckRetrySeconds"), "Studio override")
+	local retryHook = string.match(body, "if RunService:IsStudio%(%) then.-PassCheckRetrySeconds")
+	expect.truthy(retryHook, "the override is Studio only")
+	local studio = source.functionBody(code, "ownsPassAsync") or ""
+	expect.truthy(string.find(studio, "RunService:IsStudio%(%)"), "the failure hook is Studio only")
 end
 
 return tests

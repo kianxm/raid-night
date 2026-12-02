@@ -38,20 +38,26 @@ function LogKit.setLabel(b: TextButton, text: string)
 	title.Text = text
 end
 
--- Square close button for a popup corner.
+-- Red X close button for a popup corner (overlaps the corner).
 function LogKit.closeX(parent: Instance): TextButton
-	local x = LogKit.ghost(parent, "Close", "X", UDim2.fromOffset(Theme.size.tapMin, Theme.size.tapMin))
-	x.AnchorPoint = Vector2.new(1, 0)
-	x.Position = UDim2.new(1, -Theme.space.s3, 0, Theme.space.s3)
+	local x = Theme.closeX(parent)
+	x.Position = UDim2.new(1, -30, 0, 30) -- popups clip their children, so sit inside the corner
 	return x
 end
 
 -- Popup: indigo panel, radius-xl2, heavy outline, accent bar across the top. Hidden until shown.
-function LogKit.popup(gui: Instance, name: string, accent: Color3, size: UDim2, maxSize: Vector2): Frame
+function LogKit.popup(
+	gui: Instance,
+	name: string,
+	accent: Color3,
+	size: UDim2,
+	maxSize: Vector2,
+	ribbonTitle: string?
+): Frame
 	local f = Theme.panel(gui, name, size, UDim2.fromScale(0.5, 0.5))
 	f.AnchorPoint = Vector2.new(0.5, 0.5)
 	f.Visible = false
-	f.ClipsDescendants = true
+	f.ClipsDescendants = ribbonTitle == nil
 	local corner = f:FindFirstChildOfClass("UICorner") :: UICorner
 	corner.CornerRadius = UDim.new(0, Theme.radius.xl2)
 	local rim = f:FindFirstChildOfClass("UIStroke") :: UIStroke
@@ -59,6 +65,18 @@ function LogKit.popup(gui: Instance, name: string, accent: Color3, size: UDim2, 
 	local cap = Instance.new("UISizeConstraint")
 	cap.MaxSize = maxSize
 	cap.Parent = f
+	if ribbonTitle then
+		-- A ribbon in the accent colour centred on the top edge (the panel does not clip it).
+		local ribbon = Theme.ribbon(f, ribbonTitle, accent)
+		ribbon.Size = UDim2.new(0.5, 0, 0, 36)
+		ribbon.ZIndex = 5
+		for _, d in ribbon:GetDescendants() do
+			if d:IsA("GuiObject") then
+				d.ZIndex = 6
+			end
+		end
+		return f
+	end
 	local bar = Instance.new("Frame")
 	bar.Name = "AccentBar"
 	bar.Size = UDim2.new(1, 0, 0, 6)

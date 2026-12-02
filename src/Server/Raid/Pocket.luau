@@ -142,6 +142,7 @@ local function padPart(pocket: Pocket, padIndex: number): BasePart
 	created.CFrame = CFrame.new(Pocket.world(pocket, point.x, point.z, 0.2))
 	Kit.dress(created, "pocket_pad")
 	local prompt = Instance.new("ProximityPrompt")
+	prompt.Name = "StealPrompt" -- StealController (client) finds the Grab/Hold UI by this name
 	prompt.ActionText = "Grab"
 	prompt.KeyboardKeyCode = Enum.KeyCode.F
 	prompt.HoldDuration = 0.5
